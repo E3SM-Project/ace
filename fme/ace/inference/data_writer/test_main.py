@@ -53,7 +53,7 @@ def test_has_subwriters_enabled_all_off():
 def test_has_subwriters_enabled_field_set_is_current():
     """Fail if a new boolean or list[*Config] field is added that might enable
     a writer but isn't listed in _WRITER_ENABLING_FIELDS."""
-    non_writer_fields = {"names", "time_coarsen"}
+    non_writer_fields = {"names", "prediction_names", "time_coarsen"}
     known = _WRITER_ENABLING_FIELDS | non_writer_fields
     actual = {f.name for f in dataclasses.fields(DataWriterConfig)}
     unknown = actual - known
