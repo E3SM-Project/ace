@@ -669,20 +669,47 @@ def test_coupled_ocean_fraction_config_uses_configured_land_fraction_name():
     land_fraction = torch.tensor([0.2])
     ocean_sea_ice_fraction = torch.tensor([0.5])
 
-    ocean_data = config.build_ocean_data(
+    fractions = config.compute_fractions(
         forcings_from_ocean={"ocean_sea_ice_fraction": ocean_sea_ice_fraction},
         atmos_forcing_data={"LANDFRAC": land_fraction},
     )
 
-    torch.testing.assert_close(ocean_data.land_fraction, land_fraction)
+    torch.testing.assert_close(fractions.land, land_fraction)
     torch.testing.assert_close(
-        ocean_data.sea_ice_fraction,
+        fractions.sea_ice,
         ocean_sea_ice_fraction * (1 - land_fraction),
     )
     torch.testing.assert_close(
-        ocean_data.ocean_fraction,
+        fractions.ocean,
         1 - land_fraction - ocean_sea_ice_fraction * (1 - land_fraction),
     )
+
+
+def test_coupled_ocean_fraction_config_land_off_ocean_mask():
+    """Cells outside the ocean mask become land only when the option is on."""
+    land_fraction = torch.tensor([0.2, 0.3])
+    sea_ice = torch.tensor([0.5, float("nan")])
+    mask = torch.tensor([1.0, 0.0])
+    for land_off_ocean_mask, expected_land in [
+        (False, land_fraction),
+        (True, torch.tensor([0.2, 1.0])),
+    ]:
+        config = CoupledOceanFractionConfig(
+            sea_ice_fraction_name="ocean_sea_ice_fraction",
+            land_fraction_name="LANDFRAC",
+            land_off_ocean_mask=land_off_ocean_mask,
+        )
+        fractions = config.compute_fractions(
+            forcings_from_ocean={"ocean_sea_ice_fraction": sea_ice},
+            atmos_forcing_data={"LANDFRAC": land_fraction},
+            ocean_mask=mask,
+        )
+        torch.testing.assert_close(fractions.land, expected_land)
+        if land_off_ocean_mask:
+            torch.testing.assert_close(
+                fractions.land + fractions.ocean + fractions.sea_ice,
+                torch.ones(2),
+            )
 
 
 def test_coupled_ocean_fraction_config_requires_registered_sea_ice_fraction_name():
@@ -1622,6 +1649,64 @@ def test__get_atmosphere_forcings(
         torch.testing.assert_close(
             new_atmos_forcings[name], torch.nan_to_num(expected_atmos_forcings[name])
         )
+
+
+def test__get_atmosphere_forcings_land_off_ocean_mask():
+    """With land_off_ocean_mask, the atmosphere gets a partition that sums to one,
+    with off-mask cells as land, while SST is still zeroed off the mask."""
+    torch.manual_seed(0)
+    ocean_fraction_prediction = CoupledOceanFractionConfig(
+        sea_ice_fraction_name="ocean_sea_ice_fraction",
+        land_fraction_name="land_fraction",
+        sea_ice_fraction_name_in_atmosphere="sea_ice_fraction",
+        land_off_ocean_mask=True,
+    )
+    config = get_stepper_config(
+        ocean_in_names=["land_fraction", "sst", "a_diag", "ocean_sea_ice_fraction"],
+        ocean_out_names=["sst", "ocean_sea_ice_fraction"],
+        atmosphere_in_names=[
+            "land_fraction",
+            "ocean_frac",
+            "sfc_temp",
+            "sea_ice_fraction",
+        ],
+        atmosphere_out_names=["sfc_temp", "a_diag"],
+        sst_name_in_ocean_data="sst",
+        sfc_temp_name_in_atmosphere_data="sfc_temp",
+        ocean_fraction_name="ocean_frac",
+        ocean_fraction_prediction=ocean_fraction_prediction,
+    )
+    vertical_coord = Mock(spec=CoupledVerticalCoordinate)
+    vertical_coord.atmosphere = NullVerticalCoordinate()
+    vertical_coord.ocean = NullVerticalCoordinate()
+    sst_mask = torch.ones(N_LAT, N_LON).to(fme.get_device())
+    sst_mask[0, 0] = 0
+    dataset_info = CoupledDatasetInfoBuilder(
+        vcoord=vertical_coord,
+        ocean_spatial_mask_provider=SpatialMaskProvider({"mask_2d": sst_mask}),
+    ).dataset_info
+    coupler = config.get_stepper(dataset_info)
+    shape_ocean = (1, 1, N_LAT, N_LON)
+    shape_atmos = (1, coupler.n_inner_steps + 1, N_LAT, N_LON)
+    forcings_from_ocean = {
+        "ocean_sea_ice_fraction": torch.rand(*shape_ocean, device=fme.get_device()),
+        "sst": torch.rand(*shape_ocean, device=fme.get_device()),
+    }
+    for tensor in forcings_from_ocean.values():
+        tensor[..., 0, 0] = float("nan")
+    land = torch.rand(*shape_atmos, device=fme.get_device())
+    atmos_forcing_data = {"land_fraction": land}
+    new = coupler._get_atmosphere_forcings(atmos_forcing_data, forcings_from_ocean)
+    total = new["land_fraction"] + new["ocean_frac"] + new["sea_ice_fraction"]
+    torch.testing.assert_close(total, torch.ones_like(total))
+    assert torch.all(new["land_fraction"][..., 0, 0] == 1)
+    assert torch.all(new["ocean_frac"][..., 0, 0] == 0)
+    assert torch.all(new["sfc_temp"][..., 0, 0] == 0)
+    torch.testing.assert_close(new["land_fraction"][..., 1:, :], land[..., 1:, :])
+    expected_ice = forcings_from_ocean["ocean_sea_ice_fraction"] * (1 - land)
+    torch.testing.assert_close(
+        new["sea_ice_fraction"][..., 1:, :], expected_ice[..., 1:, :]
+    )
 
 
 def test__get_ocean_forcings():
