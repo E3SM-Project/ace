@@ -112,9 +112,14 @@ class OceanConfig:
             remains an input, an output and a loss target, and the initial
             condition's surface temperature is blended with this field once at
             the start of every standalone rollout, as the coupler does at each
-            coupled window start (with interpolate, the coupler blends a state
-            already blended with the previous window's SST, so the two differ
-            at fractional cells of a window's first input). The field is
+            coupled window start (the coupler prescribes a state already
+            prescribed with the previous window's SST, so the two differ on a
+            window's first input: with interpolate by
+            f_old * (1 - f_new) * (SST_old - T) at every cell, where T is the
+            unprescribed surface temperature and f_old, f_new the ocean
+            fractions of the two windows, and without it by SST_old - T where
+            the ocean fraction rounds to 1 in the old window and to 0 in the
+            new one; see fme/coupled/test_replay_equivalence.py). The field is
             required from the data but is not a network input unless it is
             also listed in in_names. It must be finite everywhere, so fill it
             off the ocean mask as the coupler fills the fields it supplies:
