@@ -193,11 +193,13 @@ def write_end_stamped_netcdfs(
     stamp: typing.Literal["end", "start"] = "end",
     n_lat: int = 4,
     n_lon: int = 8,
+    values: dict[str, np.ndarray] | None = None,
 ) -> EndStampedData:
     """Write random lat-lon fields whose records are stamped at the ends of
     their time bounds, like E3SM history files: record i describes
     (t_i - timestep, t_i]. With stamp="start", times are the starts of the
-    bounds instead.
+    bounds instead. Fields in ``values`` ([time, lat, lon] float32 arrays) are
+    written instead of random ones.
     """
     directory.mkdir()
     if first_end_hours is None:
@@ -209,6 +211,13 @@ def write_end_stamped_netcdfs(
         name: rng.normal(size=(n_records, n_lat, n_lon)).astype(np.float32)
         for name in names
     }
+    for name, array in (values or {}).items():
+        if name not in data or array.shape != data[name].shape:
+            raise ValueError(
+                f"values['{name}'] must be one of names, shaped "
+                f"{(n_records, n_lat, n_lon)}."
+            )
+        data[name] = array.astype(np.float32)
     stamped = hours if stamp == "end" else bounds[:, 0]
     records_per_file = records_per_file or n_records
     for i, start in enumerate(range(0, n_records, records_per_file)):
@@ -239,6 +248,80 @@ def write_end_stamped_netcdfs(
             ds["mask_2d"] = (("lat", "lon"), mask)
         ds.to_netcdf(directory / f"data_{i:03d}.nc")
     return EndStampedData(XarrayDataConfig(data_path=str(directory)), hours, data)
+
+
+@dataclasses.dataclass
+class SurfaceExchangeData:
+    """Data written by write_surface_exchange_netcdfs."""
+
+    ocean: EndStampedData
+    atmosphere: EndStampedData
+    mask: np.ndarray  # the ocean's mask_2d, [lat, lon]
+
+
+SURFACE_EXCHANGE_OCEAN_NAMES = ["sst", "ocean_sea_ice_fraction"]
+SURFACE_EXCHANGE_ATMOSPHERE_NAMES = ["TS", "LANDFRAC", "OCNFRAC", "ICEFRAC"]
+
+
+def write_surface_exchange_netcdfs(
+    directory: pathlib.Path,
+    n_windows: int,
+    window_hours: int = 120,
+    atmosphere_hours: int = 6,
+    atmosphere_names: list[str] | None = None,
+    atmosphere_values: dict[str, np.ndarray] | None = None,
+    n_lat: int = 6,
+    n_lon: int = 8,
+) -> SurfaceExchangeData:
+    """Write MPAS-like 5-day ocean and EAM-like 6-hourly atmosphere files.
+
+    The ocean has the names in SURFACE_EXCHANGE_OCEAN_NAMES, NaN outside its
+    mask_2d (as raw MPAS output), with a sea-ice concentration in [0, 1]
+    that changes between records. The atmosphere has the names in
+    SURFACE_EXCHANGE_ATMOSPHERE_NAMES, a static LANDFRAC in [0, 1] (with
+    exact 0s and 1s) and random EAM-like OCNFRAC and ICEFRAC, plus
+    ``atmosphere_names`` (random unless given in ``atmosphere_values``). Both
+    start at hour 0: the first ocean record ends the window of the first
+    ``window_hours / atmosphere_hours`` atmosphere records.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(0)
+    mask = (rng.uniform(size=(n_lat, n_lon)) > 0.3).astype(np.float32)
+    mask[0] = 0.0
+    mask[-1] = 1.0
+    sst = rng.uniform(270.0, 300.0, size=(n_windows, n_lat, n_lon))
+    ice = rng.uniform(size=(n_windows, n_lat, n_lon))
+    ice[:, 1, :2] = [0.0, 1.0]
+    for field in (sst, ice):
+        field[:, mask == 0] = np.nan
+    n_per_window = window_hours // atmosphere_hours
+    n_atmosphere = n_windows * n_per_window
+    land = rng.uniform(size=(n_lat, n_lon))
+    land[-1, :2] = [0.0, 1.0]
+    ocean = write_end_stamped_netcdfs(
+        directory / "ocean",
+        SURFACE_EXCHANGE_OCEAN_NAMES,
+        window_hours,
+        n_records=n_windows,
+        mask=mask,
+        n_lat=n_lat,
+        n_lon=n_lon,
+        values={"sst": sst, "ocean_sea_ice_fraction": ice},
+    )
+    atmosphere = write_end_stamped_netcdfs(
+        directory / "atmosphere",
+        SURFACE_EXCHANGE_ATMOSPHERE_NAMES + list(atmosphere_names or []),
+        atmosphere_hours,
+        n_records=n_atmosphere,
+        records_per_file=31,
+        n_lat=n_lat,
+        n_lon=n_lon,
+        values={
+            "LANDFRAC": np.broadcast_to(land, (n_atmosphere, n_lat, n_lon)),
+            **(atmosphere_values or {}),
+        },
+    )
+    return SurfaceExchangeData(ocean=ocean, atmosphere=atmosphere, mask=mask)
 
 
 def end_stamped_hours(time: xr.DataArray) -> np.ndarray:

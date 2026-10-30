@@ -9,12 +9,19 @@ from fme.core.dataset.concat import ConcatDatasetConfig
 from fme.core.dataset.merged import MergeDatasetConfig, MergeNoConcatDatasetConfig
 from fme.core.dataset.schedule import IntSchedule
 from fme.core.dataset.testing import (
+    SURFACE_EXCHANGE_OCEAN_NAMES,
     EndStampedData,
+    SurfaceExchangeData,
     end_stamped_hours,
     write_end_stamped_netcdfs,
+    write_surface_exchange_netcdfs,
 )
 from fme.core.dataset.time import TimeSlice
-from fme.core.dataset.time_augment import TimeAugmentDataset, TimeAugmentDatasetConfig
+from fme.core.dataset.time_augment import (
+    HeldSurfaceFractionsConfig,
+    TimeAugmentDataset,
+    TimeAugmentDatasetConfig,
+)
 from fme.core.dataset.xarray import XarrayDataConfig
 
 _SIX_HOURS = 6
@@ -417,3 +424,174 @@ def test_config_validation(kwargs, match):
     )
     with pytest.raises(ValueError, match=match):
         TimeAugmentDatasetConfig(**{**defaults, **kwargs})
+
+
+def _surface_fractions(**kwargs) -> HeldSurfaceFractionsConfig:
+    return HeldSurfaceFractionsConfig(
+        **{
+            "land_fraction_name": "LANDFRAC",
+            "ocean_fraction_name": "OCNFRAC",
+            "sea_ice_fraction_name": "ocean_sea_ice_fraction",
+            "sea_ice_fraction_name_in_atmosphere": "ICEFRAC",
+            **kwargs,
+        }
+    )
+
+
+def _surface_hold_config(data: SurfaceExchangeData, **kwargs):
+    # atmosphere times before the first ocean record have nothing to hold
+    return TimeAugmentDatasetConfig(
+        base=dataclasses.replace(
+            data.atmosphere.config, subset=TimeSlice("2000-01-06")
+        ),
+        source=data.ocean.config,
+        names=SURFACE_EXCHANGE_OCEAN_NAMES,
+        mode="hold",
+        surface_fractions=_surface_fractions(**kwargs),
+    )
+
+
+_SURFACE_NAMES = ["TS", "LANDFRAC", "OCNFRAC", "ICEFRAC", "sst"]
+
+
+def test_hold_surface_fractions_partition_each_cell(tmp_path):
+    """The base's land fraction and the held sea-ice concentration give a
+    partition that sums to one, with the cells off the ocean's mask as land;
+    it replaces the base's EAM fractions, and the held fields are 0 off the
+    mask."""
+    data = write_surface_exchange_netcdfs(tmp_path, n_windows=3)
+    dataset, properties = _surface_hold_config(data).build(
+        _SURFACE_NAMES, IntSchedule.from_constant(_N_PER_WINDOW + 1)
+    )
+    assert set(properties.variable_metadata) == set(_SURFACE_NAMES)
+    off = torch.as_tensor(data.mask) == 0
+    on = ~off
+    for idx in (0, _N_PER_WINDOW - 1):
+        tensors, time, _, _, _ = dataset[idx]
+        # the sea ice is read for the partition but was not requested
+        assert set(tensors) == set(_SURFACE_NAMES)
+        for j, t in enumerate(end_stamped_hours(time)):
+            land = torch.as_tensor(data.atmosphere.held("LANDFRAC", t))
+            ice = torch.as_tensor(data.ocean.held("ocean_sea_ice_fraction", t))
+            sst = torch.as_tensor(data.ocean.held("sst", t))
+            fractions = [
+                tensors[name][j] for name in ("LANDFRAC", "OCNFRAC", "ICEFRAC")
+            ]
+            total = sum(fractions)
+            torch.testing.assert_close(total, torch.ones_like(total))
+            assert torch.all(fractions[0][off] == 1)
+            assert torch.all(fractions[1][off] == 0)
+            assert torch.all(fractions[2][off] == 0)
+            assert torch.all(tensors["sst"][j][off] == 0)
+            torch.testing.assert_close(fractions[0][on], land[on])
+            torch.testing.assert_close(fractions[1][on], ((1 - ice) * (1 - land))[on])
+            torch.testing.assert_close(fractions[2][on], (ice * (1 - land))[on])
+            torch.testing.assert_close(tensors["sst"][j][on], sst[on])
+            np.testing.assert_array_equal(
+                tensors["TS"][j].numpy(), data.atmosphere.held("TS", t)
+            )
+
+
+def test_hold_surface_fractions_without_an_atmosphere_sea_ice_name(tmp_path):
+    """As in the coupler, the cell fraction then replaces the held sea ice."""
+    data = write_surface_exchange_netcdfs(tmp_path, n_windows=2)
+    config = _surface_hold_config(data, sea_ice_fraction_name_in_atmosphere=None)
+    names = ["LANDFRAC", "OCNFRAC", "ocean_sea_ice_fraction", "sst"]
+    dataset, _ = config.build(names, IntSchedule.from_constant(2))
+    tensors = dataset[0][0]
+    assert set(tensors) == set(names)
+    total = tensors["LANDFRAC"] + tensors["OCNFRAC"] + tensors["ocean_sea_ice_fraction"]
+    torch.testing.assert_close(total, torch.ones_like(total))
+
+
+def test_hold_surface_fractions_replace_the_land_fraction_alone(tmp_path):
+    """Requesting only the land fraction still gives the partition's."""
+    data = write_surface_exchange_netcdfs(tmp_path, n_windows=2)
+    dataset, _ = _surface_hold_config(data).build(
+        ["TS", "LANDFRAC"], IntSchedule.from_constant(2)
+    )
+    tensors = dataset[0][0]
+    assert set(tensors) == {"TS", "LANDFRAC"}
+    assert torch.all(tensors["LANDFRAC"][:, torch.as_tensor(data.mask) == 0] == 1)
+
+
+def test_hold_surface_fractions_inference_dataset(tmp_path):
+    data = write_surface_exchange_netcdfs(tmp_path, n_windows=3)
+    config = _surface_hold_config(data)
+    training, _ = config.build(_SURFACE_NAMES, IntSchedule.from_constant(3))
+    # inference data is not subset
+    inference = dataclasses.replace(
+        config, base=data.atmosphere.config
+    ).build_inference_dataset(_SURFACE_NAMES, IntSchedule.from_constant(3))
+    first = _N_PER_WINDOW - 1  # the time of the first ocean record
+    tensors = inference.get_sample_by_time_slice(slice(first, first + 3))[0]
+    expected = training[0][0]
+    assert set(tensors) == set(expected)
+    for name in _SURFACE_NAMES:
+        assert torch.equal(tensors[name], expected[name])
+
+
+def test_hold_surface_fractions_need_a_source_mask(tmp_path):
+    data = write_surface_exchange_netcdfs(tmp_path, n_windows=2)
+    unmasked = write_end_stamped_netcdfs(
+        tmp_path / "unmasked",
+        SURFACE_EXCHANGE_OCEAN_NAMES,
+        _FIVE_DAYS,
+        n_records=2,
+        n_lat=6,
+        n_lon=8,
+    )
+    config = dataclasses.replace(_surface_hold_config(data), source=unmasked.config)
+    with pytest.raises(ValueError, match="no spatial mask for 'sst'"):
+        config.build(["TS", "OCNFRAC"], IntSchedule.from_constant(2))
+
+
+def test_hold_surface_fractions_override_only_their_own_names(tmp_path):
+    """The base's OCNFRAC and ICEFRAC are replaced, but a held field may still
+    not share a base variable's name."""
+    data = write_surface_exchange_netcdfs(tmp_path, n_windows=2)
+    config = _surface_hold_config(data)
+    assert isinstance(config.base, XarrayDataConfig)
+    colliding = dataclasses.replace(
+        config, base=dataclasses.replace(config.base, rename={"TS": "sst"})
+    )
+    with pytest.raises(ValueError, match="also variables of the base"):
+        colliding.build(["sst", "OCNFRAC"], IntSchedule.from_constant(2))
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"mode": "window_mean"}, "needs mode 'hold'"),
+        ({"names": ["sst"]}, "'ocean_sea_ice_fraction' must be one of the added"),
+        ({"names": ["ocean_sea_ice_fraction"]}, "'sst' must be one of the added"),
+        (
+            {"names": SURFACE_EXCHANGE_OCEAN_NAMES + ["OCNFRAC"]},
+            r"fractions \['OCNFRAC'\] may not also be added",
+        ),
+    ],
+)
+def test_surface_fractions_config_validation(kwargs, match):
+    defaults = dict(
+        base=XarrayDataConfig(data_path="b"),
+        source=XarrayDataConfig(data_path="s"),
+        names=SURFACE_EXCHANGE_OCEAN_NAMES,
+        mode="hold",
+        surface_fractions=_surface_fractions(),
+    )
+    with pytest.raises(ValueError, match=match):
+        TimeAugmentDatasetConfig(**{**defaults, **kwargs})
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"sea_ice_fraction_name": "ICEFRAC"}, "must be registered"),
+        ({"ocean_fraction_name": "LANDFRAC"}, "distinct"),
+        ({"sea_ice_fraction_name_in_atmosphere": "OCNFRAC"}, "distinct"),
+        ({"sea_surface_temperature_name": "OCNFRAC"}, "may not be a fraction"),
+    ],
+)
+def test_held_surface_fractions_config_validation(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        _surface_fractions(**kwargs)

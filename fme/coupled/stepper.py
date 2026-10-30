@@ -44,11 +44,17 @@ from fme.core.generics.optimization import OptimizationABC
 from fme.core.generics.train_stepper import TrainOutputABC, TrainStepperABC
 from fme.core.loss import StepLoss, StepLossConfig
 from fme.core.ocean import OceanConfig
-from fme.core.ocean_data import OCEAN_FIELD_NAME_PREFIXES
 from fme.core.optimization import NullOptimization
 from fme.core.step.output import StepOutput
 from fme.core.stepper_state import StepperState
-from fme.core.surface_fractions import SurfaceFractions, compute_surface_fractions
+from fme.core.surface_fractions import (
+    HasMaskTensors,
+    SurfaceFractions,
+    compute_surface_fractions_from_ocean,
+    get_sea_ice_fraction_kind,
+    ocean_fields_for_atmosphere,
+    zero_off_mask,
+)
 from fme.core.tensors import add_ensemble_dim, unfold_ensemble_dim
 from fme.core.timing import GlobalTimer
 from fme.core.training_history import TrainingHistory, TrainingJob
@@ -124,19 +130,16 @@ class CoupledOceanFractionConfig:
     land_off_ocean_mask: bool = False
 
     def __post_init__(self):
-        self._get_canonical_sea_ice_fraction_name()
-
-    def _get_canonical_sea_ice_fraction_name(self) -> str:
-        sea_ice_frac_name = self.sea_ice_fraction_name
-        if sea_ice_frac_name in OCEAN_FIELD_NAME_PREFIXES["sea_ice_fraction"]:
-            return "sea_ice_fraction"
-        elif sea_ice_frac_name in OCEAN_FIELD_NAME_PREFIXES["ocean_sea_ice_fraction"]:
-            return "ocean_sea_ice_fraction"
-        else:
+        if get_sea_ice_fraction_kind(self.sea_ice_fraction_name) is None:
             raise ValueError(
-                f"CoupledOceanFractionConfig expected {sea_ice_frac_name} to be "
-                "registered in OCEAN_FIELD_NAME_PREFIXES as a sea ice fraction."
+                f"CoupledOceanFractionConfig expected {self.sea_ice_fraction_name} "
+                "to be registered in OCEAN_FIELD_NAME_PREFIXES as a sea ice fraction."
             )
+
+    @property
+    def atmosphere_sea_ice_fraction_name(self) -> str:
+        """Name under which the atmosphere receives the sea-ice fraction."""
+        return self.sea_ice_fraction_name_in_atmosphere or self.sea_ice_fraction_name
 
     def validate_ocean_prognostic_names(self, prognostic_names: Iterable[str]):
         if self.sea_ice_fraction_name not in prognostic_names:
@@ -172,11 +175,9 @@ class CoupledOceanFractionConfig:
 
         """
         filtered = [name for name in unfiltered_names if name != ocean_fraction_name]
-
-        sea_ice_fraction_name = (
-            self.sea_ice_fraction_name_in_atmosphere or self.sea_ice_fraction_name
-        )
-        filtered = [name for name in filtered if name != sea_ice_fraction_name]
+        filtered = [
+            name for name in filtered if name != self.atmosphere_sea_ice_fraction_name
+        ]
 
         return filtered
 
@@ -191,15 +192,34 @@ class CoupledOceanFractionConfig:
 
         ``ocean_mask`` is used only if ``land_off_ocean_mask`` is True.
         """
-        sea_ice = forcings_from_ocean[self.sea_ice_fraction_name]
-        land_frac = atmos_forcing_data[self.land_fraction_name]
-        mask = ocean_mask if self.land_off_ocean_mask else None
-        if self._get_canonical_sea_ice_fraction_name() == "sea_ice_fraction":
-            return compute_surface_fractions(
-                land_frac, sea_ice_fraction=sea_ice, ocean_mask=mask
-            )
-        return compute_surface_fractions(
-            land_frac, ocean_sea_ice_fraction=sea_ice, ocean_mask=mask
+        return compute_surface_fractions_from_ocean(
+            atmos_forcing_data[self.land_fraction_name],
+            forcings_from_ocean[self.sea_ice_fraction_name],
+            self.sea_ice_fraction_name,
+            ocean_mask=ocean_mask if self.land_off_ocean_mask else None,
+        )
+
+    def ocean_fields_for_atmosphere(
+        self,
+        forcings_from_ocean: TensorMapping,
+        atmos_forcing_data: TensorMapping,
+        ocean_masks: HasMaskTensors,
+        ocean_fraction_name: str,
+        sst_name: str,
+    ) -> TensorDict:
+        """The ocean fields and the surface partition handed to the atmosphere
+        (see fme.core.surface_fractions.ocean_fields_for_atmosphere).
+        """
+        return ocean_fields_for_atmosphere(
+            forcings_from_ocean,
+            atmos_forcing_data[self.land_fraction_name],
+            ocean_masks,
+            sea_ice_fraction_name=self.sea_ice_fraction_name,
+            land_fraction_name=self.land_fraction_name,
+            ocean_fraction_name=ocean_fraction_name,
+            sea_ice_fraction_name_in_atmosphere=self.atmosphere_sea_ice_fraction_name,
+            sea_surface_temperature_name=sst_name,
+            land_off_ocean_mask=self.land_off_ocean_mask,
         )
 
 
@@ -1126,49 +1146,25 @@ class CoupledStepper:
 
         """
         ocean_frac_name = self._config.ocean_fraction_name
-        forcings_from_ocean = dict(forcings_from_ocean)
         if self._config.ocean_fraction_prediction is None:
             # for convenience, move the atmos's ocean fraction to the
             # forcings_from_ocean dict
-            forcings_from_ocean[ocean_frac_name] = atmos_forcing_data[ocean_frac_name]
-        else:
-            # compute ocean frac from land frac and ocean-predicted sea ice frac
-            ofrac_config = self._config.ocean_fraction_prediction
-            fractions = ofrac_config.compute_fractions(
-                forcings_from_ocean,
-                atmos_forcing_data,
-                ocean_mask=self._ocean_spatial_mask_provider.get_mask_tensor_for(
-                    self._config.sst_name
-                ),
+            return zero_off_mask(
+                {
+                    **forcings_from_ocean,
+                    ocean_frac_name: atmos_forcing_data[ocean_frac_name],
+                },
+                self._ocean_spatial_mask_provider,
             )
-            sea_ice_frac_name = (
-                ofrac_config.sea_ice_fraction_name_in_atmosphere
-                or ofrac_config.sea_ice_fraction_name
-            )
-            forcings_from_ocean[sea_ice_frac_name] = fractions.sea_ice
-            forcings_from_ocean[ocean_frac_name] = fractions.ocean
-            if ofrac_config.land_off_ocean_mask:
-                # the partition is already consistent with the mask; the zeroing
-                # below must not touch it (it would zero the land fraction)
-                partition = {
-                    ofrac_config.land_fraction_name: fractions.land,
-                    sea_ice_frac_name: forcings_from_ocean.pop(sea_ice_frac_name),
-                    ocean_frac_name: forcings_from_ocean.pop(ocean_frac_name),
-                }
-                forcings_from_ocean = self._zero_off_ocean_mask(forcings_from_ocean)
-                forcings_from_ocean.update(partition)
-                return forcings_from_ocean
-        return self._zero_off_ocean_mask(forcings_from_ocean)
-
-    def _zero_off_ocean_mask(self, forcings_from_ocean: TensorDict) -> TensorDict:
-        """Set ocean-supplied fields to 0 outside the ocean's spatial mask."""
-        for name, tensor in forcings_from_ocean.items():
-            # set ocean invalid points to 0 based on the ocean masking
-            mask = self._ocean_spatial_mask_provider.get_mask_tensor_for(name)
-            if mask is not None:
-                mask = mask.expand(tensor.shape)
-                forcings_from_ocean[name] = tensor.where(mask != 0, 0)
-        return forcings_from_ocean
+        # compute the partition from the land fraction and the ocean-predicted
+        # sea ice, with the function standalone atmosphere training uses
+        return self._config.ocean_fraction_prediction.ocean_fields_for_atmosphere(
+            forcings_from_ocean,
+            atmos_forcing_data,
+            self._ocean_spatial_mask_provider,
+            ocean_fraction_name=ocean_frac_name,
+            sst_name=self._config.sst_name,
+        )
 
     def _get_atmosphere_forcings(
         self,

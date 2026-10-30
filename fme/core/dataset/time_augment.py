@@ -15,7 +15,9 @@ reduced onto those times:
   instead, which this mode does not reproduce.)
 - ``hold``: the value at base time ``t`` is the source record with the latest
   time ``<= t``. This is the ocean state the coupler holds for the atmosphere
-  window that starts at that record's time.
+  window that starts at that record's time. With ``HeldSurfaceFractionsConfig``
+  it also gives the atmosphere the surface partition and fills the held fields
+  off the ocean's masks, with the function the coupler uses.
 
 Both modes take source times as the ends of the intervals the records
 describe (E3SM history files and the MPAS 5-day streams are end-stamped). This
@@ -36,6 +38,7 @@ import xarray as xr
 from fme.core.dataset.cdf5 import get_xarray_engine
 from fme.core.dataset.concat import ConcatDatasetConfig
 from fme.core.dataset.config import DatasetConfigABC
+from fme.core.dataset.data_typing import VariableMetadata
 from fme.core.dataset.dataset import DatasetABC, DatasetItem
 from fme.core.dataset.merged import (
     MergeDatasetConfig,
@@ -47,7 +50,12 @@ from fme.core.dataset.merged import (
 from fme.core.dataset.properties import DatasetProperties
 from fme.core.dataset.schedule import IntSchedule
 from fme.core.dataset.xarray import XarrayDataConfig, XarrayDataset, get_raw_paths
-from fme.core.typing_ import Slice, TensorDict
+from fme.core.surface_fractions import (
+    HasMaskTensors,
+    get_sea_ice_fraction_kind,
+    ocean_fields_for_atmosphere,
+)
+from fme.core.typing_ import Slice, TensorDict, TensorMapping
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +80,127 @@ def _format_seconds(seconds: np.ndarray, calendar: str) -> list[str]:
     ]
 
 
+@dataclasses.dataclass
+class HeldSurfaceFractionsConfig:
+    """
+    The surface partition and the filled ocean fields that the coupler hands
+    the atmosphere, for a ``hold`` dataset that gives the atmosphere the ocean's
+    fields (base: the atmosphere dataset, source: the ocean dataset).
+
+    The land, open-ocean and sea-ice fractions of each cell are computed from
+    the base's land fraction and the held sea ice, and the held fields are set
+    to 0 off their source masks, by the function the coupler uses
+    (``fme.core.surface_fractions.ocean_fields_for_atmosphere``) with the
+    coupler's ``land_off_ocean_mask: true``: cells outside the ocean's surface
+    mask are land. The computed fractions replace the base's fields of the same
+    names. Set the names as in the coupled ``ocean_fraction_prediction``
+    (``CoupledOceanFractionConfig``), whose ``land_off_ocean_mask`` must be
+    true for the two to agree.
+
+    Parameters:
+        land_fraction_name: Name of the base's static land fraction. It is
+            replaced by the land fraction of the partition (1 off the ocean's
+            surface mask).
+        ocean_fraction_name: Name of the atmosphere's open-ocean fraction (its
+            OceanConfig.ocean_fraction_name). It replaces the base's field of
+            this name, if there is one.
+        sea_ice_fraction_name: Name of the held ocean sea ice. It must be one
+            of the added names and be registered in OCEAN_FIELD_NAME_PREFIXES
+            as a fraction of the grid cell (sea_ice_fraction) or of the sea
+            surface (ocean_sea_ice_fraction).
+        sea_ice_fraction_name_in_atmosphere: Name of the atmosphere's sea-ice
+            fraction of the grid cell, if different from sea_ice_fraction_name.
+            It replaces the base's field of this name, if there is one. If
+            unset, the cell fraction replaces the held sea ice, as in the
+            coupler.
+        sea_surface_temperature_name: Name of the held SST (the coupler's
+            sst_name). It must be one of the added names, and its source mask
+            is the ocean's surface mask.
+    """
+
+    land_fraction_name: str
+    ocean_fraction_name: str
+    sea_ice_fraction_name: str
+    sea_ice_fraction_name_in_atmosphere: str | None = None
+    sea_surface_temperature_name: str = "sst"
+
+    def __post_init__(self):
+        if get_sea_ice_fraction_kind(self.sea_ice_fraction_name) is None:
+            raise ValueError(
+                "HeldSurfaceFractionsConfig.sea_ice_fraction_name "
+                f"'{self.sea_ice_fraction_name}' must be registered in "
+                "OCEAN_FIELD_NAME_PREFIXES as a sea ice fraction."
+            )
+        partition = self.partition_names
+        if len(set(partition)) != len(partition):
+            raise ValueError(
+                "HeldSurfaceFractionsConfig needs distinct land, ocean and "
+                f"sea-ice fraction names, got {partition}."
+            )
+        if self.sea_surface_temperature_name in partition:
+            raise ValueError(
+                "HeldSurfaceFractionsConfig.sea_surface_temperature_name "
+                f"'{self.sea_surface_temperature_name}' may not be a fraction name."
+            )
+
+    @property
+    def atmosphere_sea_ice_fraction_name(self) -> str:
+        return self.sea_ice_fraction_name_in_atmosphere or self.sea_ice_fraction_name
+
+    @property
+    def partition_names(self) -> list[str]:
+        """Names of the land, open-ocean and sea-ice fractions it returns."""
+        return [
+            self.land_fraction_name,
+            self.ocean_fraction_name,
+            self.atmosphere_sea_ice_fraction_name,
+        ]
+
+    @property
+    def replaced_base_names(self) -> list[str]:
+        """Names that may be base variables, whose values it replaces."""
+        return [
+            name for name in self.partition_names if name != self.sea_ice_fraction_name
+        ]
+
+    def validate_added_names(self, names: Sequence[str]):
+        """Raise unless ``names``, the added names, hold what it needs."""
+        for field, name in (
+            ("sea_ice_fraction_name", self.sea_ice_fraction_name),
+            ("sea_surface_temperature_name", self.sea_surface_temperature_name),
+        ):
+            if name not in names:
+                raise ValueError(
+                    f"HeldSurfaceFractionsConfig.{field} '{name}' must be one "
+                    f"of the added names {list(names)}."
+                )
+        added = sorted(set(self.replaced_base_names) & set(names))
+        if added:
+            raise ValueError(
+                f"The computed surface fractions {added} may not also be added "
+                "names."
+            )
+
+    def apply(
+        self,
+        held: TensorMapping,
+        land_fraction: torch.Tensor,
+        source_masks: HasMaskTensors,
+    ) -> TensorDict:
+        """The held fields, filled off their masks, with the partition."""
+        return ocean_fields_for_atmosphere(
+            held,
+            land_fraction,
+            source_masks,
+            sea_ice_fraction_name=self.sea_ice_fraction_name,
+            land_fraction_name=self.land_fraction_name,
+            ocean_fraction_name=self.ocean_fraction_name,
+            sea_ice_fraction_name_in_atmosphere=self.atmosphere_sea_ice_fraction_name,
+            sea_surface_temperature_name=self.sea_surface_temperature_name,
+            land_off_ocean_mask=True,
+        )
+
+
 class TimeAugmentDataset(DatasetABC):
     """A base dataset with fields added from a source dataset that has a
     different time step.
@@ -82,9 +211,9 @@ class TimeAugmentDataset(DatasetABC):
     variables' metadata. In particular the spatial mask provider is the base
     dataset's only: a model trained on this dataset masks its outputs with
     these masks, and the source's would mask the wrong fields (an MPAS
-    ``mask_2d`` NaN-fills every 2D atmosphere output over land). Callers that
-    need the source's masks, e.g. to compute surface fractions from the ocean
-    model's surface mask, read them from ``source_properties``.
+    ``mask_2d`` NaN-fills every 2D atmosphere output over land). The source's
+    masks are used only for ``surface_fractions``, and are available to
+    callers as ``source_properties``.
 
     In ``hold`` mode the coupler gives one atmosphere time two ocean values: the
     time ``L`` that ends one ocean window is the output time of the last
@@ -107,6 +236,11 @@ class TimeAugmentDataset(DatasetABC):
         coverage_n_times: If given, check at construction that the source
             covers every time of every base sample of this length, and raise
             otherwise. Without it, an uncovered time raises when it is read.
+        surface_fractions: In ``hold`` mode, fill the added fields off their
+            source masks and add the surface partition computed from them and
+            the base's land fraction, as the coupler does.
+        hidden_names: Names that samples do not return: fields read or
+            computed for the surface partition that were not requested.
     """
 
     def __init__(
@@ -116,6 +250,8 @@ class TimeAugmentDataset(DatasetABC):
         names: Sequence[str],
         mode: TimeAugmentMode,
         coverage_n_times: int | None = None,
+        surface_fractions: HeldSurfaceFractionsConfig | None = None,
+        hidden_names: Sequence[str] = (),
     ):
         if mode not in ("window_mean", "hold"):
             raise ValueError(f"Unknown time augment mode '{mode}'.")
@@ -123,6 +259,8 @@ class TimeAugmentDataset(DatasetABC):
         self._source = source
         self._names = list(names)
         self._mode = mode
+        self._surface_fractions = surface_fractions
+        self._hidden_names = frozenset(hidden_names)
         base_properties = base.properties
         self._source_properties = source.properties
         if base_properties.timestep is None or self._source_properties.timestep is None:
@@ -169,9 +307,43 @@ class TimeAugmentDataset(DatasetABC):
             properties.variable_metadata[name] = (
                 self._source_properties.variable_metadata[name]
             )
+        if surface_fractions is not None:
+            self._check_surface_fractions(surface_fractions)
+            _, ocean_name, sea_ice_name = surface_fractions.partition_names
+            properties.variable_metadata[ocean_name] = VariableMetadata(
+                units="fraction", long_name="open-ocean fraction of the grid cell"
+            )
+            properties.variable_metadata[sea_ice_name] = VariableMetadata(
+                units="fraction", long_name="sea-ice fraction of the grid cell"
+            )
+        for name in self._hidden_names:
+            properties.variable_metadata.pop(name, None)
         self._properties = properties
         if coverage_n_times is not None:
             self._check_coverage(coverage_n_times)
+
+    def _check_surface_fractions(self, surface_fractions: HeldSurfaceFractionsConfig):
+        if self._mode != "hold":
+            raise ValueError("Surface fractions are only computed in hold mode.")
+        surface_fractions.validate_added_names(self._names)
+        land_name = surface_fractions.land_fraction_name
+        if land_name not in self._base.properties.variable_metadata:
+            raise ValueError(
+                "The surface fractions need the base dataset's land fraction "
+                f"'{land_name}'."
+            )
+        sst_name = surface_fractions.sea_surface_temperature_name
+        if (
+            self._source_properties.spatial_mask_provider.get_mask_tensor_for(sst_name)
+            is None
+        ):
+            # without it the coupler would pass the land fraction through
+            # unchanged, which is not the partition these fractions promise
+            raise ValueError(
+                f"The source dataset has no spatial mask for '{sst_name}' (e.g. "
+                "mask_2d), so the surface fractions cannot count the cells "
+                "outside the ocean's surface as land."
+            )
 
     @property
     def source_properties(self) -> DatasetProperties:
@@ -251,7 +423,19 @@ class TimeAugmentDataset(DatasetABC):
     def _augment(self, item: DatasetItem) -> DatasetItem:
         tensors, time, labels, epoch, missing = item
         added, added_missing = self._read_added(time)
+        if self._surface_fractions is not None:
+            added = self._surface_fractions.apply(
+                added,
+                tensors[self._surface_fractions.land_fraction_name],
+                self._source_properties.spatial_mask_provider,
+            )
         tensors = {**tensors, **added}
+        if self._hidden_names:
+            tensors = {
+                name: tensor
+                for name, tensor in tensors.items()
+                if name not in self._hidden_names
+            }
         if added_missing:
             missing = (missing or frozenset()).union(added_missing)
         return tensors, time, labels, epoch, missing
@@ -380,6 +564,16 @@ def _check_end_stamped(config: XarrayDataConfig):
 
 
 @dataclasses.dataclass
+class _SplitNames:
+    """Requested names split into those read from the base and the source."""
+
+    base: list[str]
+    added: list[str]
+    surface_fractions: HeldSurfaceFractionsConfig | None = None
+    hidden: list[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
 class TimeAugmentDatasetConfig(DatasetConfigABC):
     """
     Configuration for adding fields from a dataset with a different time step.
@@ -420,12 +614,18 @@ class TimeAugmentDatasetConfig(DatasetConfigABC):
             ``rename``). The base dataset may not have variables of these names.
         mode: How source records are reduced onto base times, "window_mean" or
             "hold".
+        surface_fractions: (Optional, ``hold`` only) Give the atmosphere the
+            surface partition and the held fields filled off the ocean's masks,
+            as the coupler does (see ``HeldSurfaceFractionsConfig``). The
+            fractions it computes are the only names that may replace base
+            variables.
     """
 
     base: MergeDatasetConfig | XarrayDataConfig
     source: XarrayDataConfig | MergeNoConcatDatasetConfig
     names: list[str]
     mode: TimeAugmentMode
+    surface_fractions: HeldSurfaceFractionsConfig | None = None
 
     def __post_init__(self):
         if len(self.names) == 0:
@@ -460,6 +660,12 @@ class TimeAugmentDatasetConfig(DatasetConfigABC):
                         f"TimeAugmentDatasetConfig.{field} must have "
                         "infer_timestep: true."
                     )
+        if self.surface_fractions is not None:
+            if self.mode != "hold":
+                raise ValueError(
+                    "TimeAugmentDatasetConfig.surface_fractions needs mode 'hold'."
+                )
+            self.surface_fractions.validate_added_names(self.names)
 
     @property
     def zarr_engine_used(self) -> bool:
@@ -514,10 +720,55 @@ class TimeAugmentDatasetConfig(DatasetConfigABC):
             )
         return source
 
-    def _split_names(self, names: Sequence[str]) -> tuple[list[str], list[str]]:
+    def _split_names(self, names: Sequence[str]) -> _SplitNames:
+        """Split the requested names into those read from the base and those
+        read from the source, adding what the surface fractions need.
+        """
+        fractions = self.surface_fractions
+        if fractions is None or not (
+            set(names) & (set(self.names) | set(fractions.partition_names))
+        ):
+            return _SplitNames(
+                base=[name for name in names if name not in self.names],
+                added=[name for name in names if name in self.names],
+            )
+        computed = set(fractions.replaced_base_names) - {fractions.land_fraction_name}
+        base = [
+            name for name in names if name not in self.names and name not in computed
+        ]
         added = [name for name in names if name in self.names]
-        base_names = [name for name in names if name not in self.names]
-        return base_names, added
+        needed_base = [fractions.land_fraction_name]
+        needed_added = [
+            fractions.sea_ice_fraction_name,
+            fractions.sea_surface_temperature_name,
+        ]
+        base += [name for name in needed_base if name not in base]
+        added += [name for name in needed_added if name not in added]
+        returned = needed_added + fractions.partition_names
+        return _SplitNames(
+            base=base,
+            added=added,
+            surface_fractions=fractions,
+            hidden=[name for name in dict.fromkeys(returned) if name not in names],
+        )
+
+    def _augment(
+        self, base: DatasetABC, split: _SplitNames, coverage_n_times: int | None
+    ) -> DatasetABC:
+        if len(split.added) == 0:
+            return base
+        source = self._build_source(split.added)
+        self._check_base_names()
+        self._check_end_stamped()
+        return TimeAugmentDataset(
+            base,
+            source,
+            split.added,
+            self.mode,
+            coverage_n_times=coverage_n_times,
+            surface_fractions=split.surface_fractions,
+            hidden_names=split.hidden,
+        )
 
     def build(
         self,
@@ -525,22 +776,13 @@ class TimeAugmentDatasetConfig(DatasetConfigABC):
         n_timesteps: IntSchedule,
         allow_missing_variables: bool = False,
     ) -> tuple[DatasetABC, DatasetProperties]:
-        base_names, added = self._split_names(names)
+        split = self._split_names(names)
         base, base_properties = self.base.build(
-            base_names, n_timesteps, allow_missing_variables=allow_missing_variables
+            split.base, n_timesteps, allow_missing_variables=allow_missing_variables
         )
-        if len(added) == 0:
+        if len(split.added) == 0:
             return base, base_properties
-        source = self._build_source(added)
-        self._check_base_names()
-        self._check_end_stamped()
-        dataset = TimeAugmentDataset(
-            base,
-            source,
-            added,
-            self.mode,
-            coverage_n_times=n_timesteps.max_value,
-        )
+        dataset = self._augment(base, split, coverage_n_times=n_timesteps.max_value)
         return dataset, dataset.properties
 
     def build_inference_dataset(
@@ -555,21 +797,11 @@ class TimeAugmentDatasetConfig(DatasetConfigABC):
         the inference windows need to be covered.
         """
         self.validate_inference()
-        base_names, added = self._split_names(names)
+        split = self._split_names(names)
         base = _build_time_indexed(
             self.base,
-            base_names,
+            split.base,
             n_timesteps,
             allow_missing_variables=allow_missing_variables,
         )
-        if len(added) == 0:
-            return base
-        source = self._build_source(added)
-        self._check_base_names()
-        self._check_end_stamped()
-        return TimeAugmentDataset(
-            base,
-            source,
-            added,
-            self.mode,
-        )
+        return self._augment(base, split, coverage_n_times=None)
