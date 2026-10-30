@@ -12,12 +12,14 @@ from fme.ace.data_loading.batch_data import BatchData
 from fme.ace.data_loading.perturbation import SSTPerturbation
 from fme.ace.requirements import DataRequirements
 from fme.core.coordinates import LatLonCoordinates
+from fme.core.dataset.dataset import DatasetABC
 from fme.core.dataset.merged import (
     MergedXarrayDataset,
     MergeNoConcatDatasetConfig,
     get_per_dataset_names,
 )
 from fme.core.dataset.properties import DatasetProperties
+from fme.core.dataset.time_augment import TimeAugmentDatasetConfig
 from fme.core.dataset.xarray import XarrayDataConfig, XarrayDataset
 from fme.core.distributed import Distributed
 from fme.core.labels import LabelEncoding
@@ -143,7 +145,7 @@ class InferenceDataLoaderConfig:
             not be updated during inference (e.g. surface temperature).
     """
 
-    dataset: XarrayDataConfig | MergeNoConcatDatasetConfig
+    dataset: XarrayDataConfig | MergeNoConcatDatasetConfig | TimeAugmentDatasetConfig
     start_indices: InferenceInitialConditionIndices | ExplicitIndices | TimestampList
     num_data_workers: int = 0
     perturbations: SSTPerturbation | None = None
@@ -157,6 +159,8 @@ class InferenceDataLoaderConfig:
             for data in self.dataset.merge:
                 if data.subset != Slice(None, None, None):
                     raise ValueError(f"Inference data may not be subset.")
+        elif isinstance(self.dataset, TimeAugmentDatasetConfig):
+            self.dataset.validate_inference()
         self._zarr_engine_used = self.dataset.zarr_engine_used
 
     @property
@@ -195,7 +199,7 @@ class ForcingDataLoaderConfig:
             not be updated during inference (e.g. surface temperature).
     """
 
-    dataset: XarrayDataConfig | MergeNoConcatDatasetConfig
+    dataset: XarrayDataConfig | MergeNoConcatDatasetConfig | TimeAugmentDatasetConfig
     num_data_workers: int = 0
     perturbations: SSTPerturbation | None = None
     persistence_names: Sequence[str] | None = None
@@ -208,6 +212,8 @@ class ForcingDataLoaderConfig:
             for data in self.dataset.merge:
                 if data.subset != Slice(None, None, None):
                     raise ValueError(f"Inference data may not be subset.")
+        elif isinstance(self.dataset, TimeAugmentDatasetConfig):
+            self.dataset.validate_inference()
 
     def build_inference_config(self, start_indices: ExplicitIndices):
         return InferenceDataLoaderConfig(
@@ -253,8 +259,9 @@ class InferenceDataset(torch.utils.data.Dataset[BatchData]):
             set(label_override) if label_override is not None else None
         )
         self._allow_missing_variables = requirements.allow_missing_variables
+        dataset: DatasetABC
         if isinstance(config.dataset, XarrayDataConfig):
-            dataset: XarrayDataset | MergedXarrayDataset = XarrayDataset(
+            dataset = XarrayDataset(
                 config.dataset,
                 requirements.names,
                 requirements.n_timesteps_schedule,
@@ -263,6 +270,13 @@ class InferenceDataset(torch.utils.data.Dataset[BatchData]):
             properties = dataset.properties
         elif isinstance(config.dataset, MergeNoConcatDatasetConfig):
             dataset = self._resolve_merged_datasets(config.dataset, requirements)
+            properties = dataset.properties
+        elif isinstance(config.dataset, TimeAugmentDatasetConfig):
+            dataset = config.dataset.build_inference_dataset(
+                requirements.names,
+                requirements.n_timesteps_schedule,
+                allow_missing_variables=requirements.allow_missing_variables,
+            )
             properties = dataset.properties
         self._properties = properties
         self._dataset = dataset

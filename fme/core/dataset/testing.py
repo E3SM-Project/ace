@@ -1,7 +1,10 @@
+import dataclasses
+import pathlib
 import typing
 from typing import Self
 
 import cftime
+import numpy as np
 import torch
 import xarray as xr
 
@@ -9,6 +12,7 @@ from fme.core.coordinates import LatLonCoordinates, NullVerticalCoordinate
 from fme.core.dataset.data_typing import VariableMetadata
 from fme.core.dataset.dataset import DatasetABC, DatasetItem
 from fme.core.dataset.properties import DatasetProperties
+from fme.core.dataset.xarray import XarrayDataConfig
 from fme.core.spatial_mask_provider import SpatialMaskProvider
 from fme.core.typing_ import TensorMapping
 
@@ -154,3 +158,92 @@ class MockDataset(DatasetABC):
 
     def set_epoch(self, epoch: int):
         self.epoch = epoch
+
+
+END_STAMPED_UNITS = "hours since 2000-01-01"
+END_STAMPED_CALENDAR = "noleap"
+
+
+@dataclasses.dataclass
+class EndStampedData:
+    """Data written by write_end_stamped_netcdfs."""
+
+    config: XarrayDataConfig
+    hours: np.ndarray  # time of each record, in END_STAMPED_UNITS
+    data: dict[str, np.ndarray]  # [time, lat, lon]
+
+    def held(self, name: str, hours: int) -> np.ndarray:
+        """The record with the latest time at or before ``hours``."""
+        return self.data[name][np.flatnonzero(self.hours <= hours)[-1]]
+
+    def window_mean(self, name: str, hours: int, window_hours: int) -> np.ndarray:
+        """The mean of the records stamped in (hours - window_hours, hours]."""
+        in_window = (self.hours > hours - window_hours) & (self.hours <= hours)
+        return self.data[name][in_window].mean(axis=0)
+
+
+def write_end_stamped_netcdfs(
+    directory: pathlib.Path,
+    names: list[str],
+    timestep_hours: int,
+    n_records: int,
+    first_end_hours: int | None = None,
+    records_per_file: int | None = None,
+    mask: np.ndarray | None = None,
+    stamp: typing.Literal["end", "start"] = "end",
+    n_lat: int = 4,
+    n_lon: int = 8,
+) -> EndStampedData:
+    """Write random lat-lon fields whose records are stamped at the ends of
+    their time bounds, like E3SM history files: record i describes
+    (t_i - timestep, t_i]. With stamp="start", times are the starts of the
+    bounds instead.
+    """
+    directory.mkdir()
+    if first_end_hours is None:
+        first_end_hours = timestep_hours
+    hours = first_end_hours + timestep_hours * np.arange(n_records)
+    bounds = np.stack([hours - timestep_hours, hours], axis=-1)
+    rng = np.random.default_rng(len(names) * 1000 + n_records)
+    data = {
+        name: rng.normal(size=(n_records, n_lat, n_lon)).astype(np.float32)
+        for name in names
+    }
+    stamped = hours if stamp == "end" else bounds[:, 0]
+    records_per_file = records_per_file or n_records
+    for i, start in enumerate(range(0, n_records, records_per_file)):
+        selection = slice(start, start + records_per_file)
+        ds = xr.Dataset(
+            {
+                **{
+                    name: (("time", "lat", "lon"), values[selection])
+                    for name, values in data.items()
+                },
+                "time_bnds": (("time", "nbnd"), bounds[selection]),
+            },
+            coords={
+                "time": (
+                    "time",
+                    stamped[selection],
+                    {
+                        "units": END_STAMPED_UNITS,
+                        "calendar": END_STAMPED_CALENDAR,
+                        "bounds": "time_bnds",
+                    },
+                ),
+                "lat": np.linspace(-60, 60, n_lat),
+                "lon": np.arange(n_lon) * 360.0 / n_lon,
+            },
+        )
+        if mask is not None:
+            ds["mask_2d"] = (("lat", "lon"), mask)
+        ds.to_netcdf(directory / f"data_{i:03d}.nc")
+    return EndStampedData(XarrayDataConfig(data_path=str(directory)), hours, data)
+
+
+def end_stamped_hours(time: xr.DataArray) -> np.ndarray:
+    """Convert the times of a sample to END_STAMPED_UNITS."""
+    values = cftime.date2num(
+        time.values, END_STAMPED_UNITS, calendar=END_STAMPED_CALENDAR
+    )
+    return np.rint(np.asarray(values, dtype=np.float64)).astype(np.int64)

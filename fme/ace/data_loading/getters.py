@@ -9,6 +9,7 @@ from fme.ace.requirements import DataRequirements, PrognosticStateDataRequiremen
 from fme.core.dataset.dataset import DatasetItem
 from fme.core.dataset.merged import MergeNoConcatDatasetConfig
 from fme.core.dataset.subset import SubsetDataset
+from fme.core.dataset.time_augment import TimeAugmentDatasetConfig
 from fme.core.dataset.xarray import XarrayDataConfig, XarrayDataset
 from fme.core.device import using_gpu
 from fme.core.distributed import Distributed
@@ -288,6 +289,12 @@ def get_forcing_data(
             ).all_times
         else:
             raise ValueError("Forcing data cannot be concatenated.")
+    elif isinstance(config.dataset, TimeAugmentDatasetConfig):
+        # with no names requested this builds only the base, which defines the
+        # times
+        available_times = config.dataset.build_inference_dataset(
+            names=[], n_timesteps=window_requirements.n_timesteps_schedule
+        ).all_times
     start_time_indices = []
     for time in initial_time.values[:, 0]:
         start_time_indices.append(available_times.get_loc(time))
