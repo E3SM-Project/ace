@@ -19,6 +19,10 @@ class StepOutput:
             None if no state is carried.
         corrector_diagnostics: The corrector's per-variable correction ``delta``
             for this step. Empty when no corrector ran or none modified anything.
+        unprescribed_surface_temperature: The output surface temperature before
+            the ocean's sea surface temperature prescription, or None when the
+            step has no ocean. It is not part of ``output``; the coupler blends
+            the next ocean SST into it at a window start.
     """
 
     output: TensorDict
@@ -26,6 +30,7 @@ class StepOutput:
     corrector_diagnostics: CorrectorDiagnostics = dataclasses.field(
         default_factory=CorrectorDiagnostics
     )
+    unprescribed_surface_temperature: torch.Tensor | None = None
 
     @classmethod
     def stack_diagnostics(

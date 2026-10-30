@@ -8,22 +8,18 @@ from the same files: TimeAugmentDatasetConfig in hold mode with surface
 fractions plus the rollout initial-condition blend for the atmosphere, and in
 window_mean mode for the ocean's atmosphere forcings.
 
-The atmosphere receives the same inputs in both modes except at the time L
-that ends a coupled window, where the coupler has two ocean records (see
-TimeAugmentDataset):
-
-- The output at L, the last of the window, is prescribed with the window's
-  ocean record in the coupler and with the next record in standalone.
-- The next window's initial condition is that output, prescribed again with the
-  next record (_prescribe_ic_sst), so it carries the old record where the new
-  prescription does not overwrite it, while standalone blends the raw state once.
-  With interpolate, the coupled initial condition minus the standalone one is
-  f_old * (1 - f_new) * (S_old - g) at every cell, where g is the atmosphere's
-  unprescribed output at L, S_old the old SST and f_old, f_new the old and new
-  ocean fractions (f * (1 - f) * (S_old - g) when the ocean fraction does not
-  change). Without interpolate it is S_old - g where the old fraction rounds to
-  1 and the new one to 0, and 0 elsewhere: it vanishes only if no cell's ocean
-  fraction crosses 0.5 between the two windows.
+The atmosphere receives the same inputs in both modes, at every step and every
+cell. The one difference is an output: at the time L that ends a coupled window
+the coupler has two ocean records (see TimeAugmentDataset), and the output at L,
+the last of the window, is prescribed with the window's ocean record in the
+coupler and with the next record in standalone. It has no consequence for the
+next step: the next window's initial condition is not that output but the
+atmosphere's unprescribed output g at L, blended once with the next record
+(_prescribe_ic_sst from StepperState.unprescribed_surface_temperature), which is
+the standalone state at L. (Re-prescribing the output at L instead, as the
+coupler did before, left f_old * (1 - f_new) * (S_old - g) in the initial
+condition with interpolate, and S_old - g where the ocean fraction rounds to 1
+at L in the old window and to 0 in the new one without it.)
 """
 
 import dataclasses
@@ -330,25 +326,16 @@ def test_coupled_inputs_equal_standalone_inputs(tmp_path, interpolate: bool):
             boundary = -2 if name in _OCEAN_SUPPLIED else -1
             _assert_equal(coupled.forcing[name][:, -1], tensor[:, boundary])
 
-        # the network inputs, except the surface temperature of the window's
-        # initial condition (checked below)
+        # the network inputs, all channels, from the window's initial condition
         window_inputs = coupled_atmosphere_inputs[
             window * _N_INNER : (window + 1) * _N_INNER
         ]
         assert len(standalone_inputs) == len(window_inputs) == _N_INNER
-        for step, (coupled_x, standalone_x) in enumerate(
-            zip(window_inputs, standalone_inputs)
-        ):
-            if step == 0:
-                coupled_x = torch.cat(
-                    [coupled_x[:, :_TS], coupled_x[:, _TS + 1 :]], dim=1
-                )
-                standalone_x = torch.cat(
-                    [standalone_x[:, :_TS], standalone_x[:, _TS + 1 :]], dim=1
-                )
+        for coupled_x, standalone_x in zip(window_inputs, standalone_inputs):
             _assert_equal(coupled_x, standalone_x)
 
-        # the initial condition: standalone blends the raw state once
+        # the initial condition: both blend the unprescribed state once, the
+        # coupler after the first window from the atmosphere's output at L
         fraction = received.forcing["OCNFRAC"][:, 0]
         sst = received.forcing["sst"][:, 0]
         g = ts_record(hours[0]).to(fraction.device)
@@ -357,36 +344,23 @@ def test_coupled_inputs_equal_standalone_inputs(tmp_path, interpolate: bool):
         _assert_equal(standalone_inputs[0][:, _TS], standalone_ic)
         coupled_ic = coupled.initial_condition["TS"][:, 0]
         _assert_equal(window_inputs[0][:, _TS], coupled_ic)
-        if window == 0:
-            _assert_equal(coupled_ic, standalone_ic)
-        else:
-            # the coupler prescribes the last output of the previous window,
-            # itself prescribed with the previous window's record, again
+        _assert_equal(coupled_ic, standalone_ic)
+        if window > 0:
+            # the test data would expose re-prescribing the previous window's
+            # last output, itself prescribed with the previous window's record
             previous = coupled_atmosphere[window - 1]
-            old_fraction = previous.forcing["OCNFRAC"][:, -1]
-            old_sst = previous.forcing["sst"][:, -1]
-            _assert_equal(
-                coupled_ic,
+            represcribed = _prescribe(
+                interpolate,
+                fraction,
+                sst,
                 _prescribe(
                     interpolate,
-                    fraction,
-                    sst,
-                    _prescribe(interpolate, old_fraction, old_sst, g),
+                    previous.forcing["OCNFRAC"][:, -1],
+                    previous.forcing["sst"][:, -1],
+                    g,
                 ),
             )
-            difference = coupled_ic.double() - standalone_ic.double()
-            if interpolate:
-                term = old_fraction * (1 - fraction) * (old_sst - g)
-                # float32 rounding of blends of ~300 K values
-                torch.testing.assert_close(difference, term.double(), atol=1e-4, rtol=0)
-            else:
-                crossed = (torch.round(old_fraction) == 1) & (
-                    torch.round(fraction) == 0
-                )
-                term = torch.where(crossed, old_sst - g, 0.0)
-                _assert_equal(difference, term.double())
-                assert crossed.any()  # the test data exercises the term
-            assert torch.any(term != 0)
+            assert (represcribed - standalone_ic).abs().max() > 1.0
 
         # the outputs, all equal but the last, prescribed at L with the window's
         # ocean record in the coupler and with the next one in standalone
@@ -460,3 +434,23 @@ def test_coupled_inputs_equal_standalone_inputs(tmp_path, interpolate: bool):
     _assert_equal(
         mid_window_ic.as_batch_data().data["TS"][:, 0], coupled_outputs[offset - 1]
     )
+    # its rollout crosses L: every network input equals the coupled one, and
+    # the outputs differ only at L, prescribed with the old ocean record in the
+    # coupler and with the new one standalone
+    n_recorded = len(_recorded_inputs(atmosphere))
+    with torch.no_grad():
+        output, _ = atmosphere.predict(
+            batch.get_start(atmosphere.prognostic_names, n_ic_timesteps=1), batch
+        )
+    standalone_inputs = _recorded_inputs(atmosphere)[n_recorded:]
+    assert len(standalone_inputs) == _N_INNER
+    for coupled_x, standalone_x in zip(
+        coupled_atmosphere_inputs[offset : offset + _N_INNER], standalone_inputs
+    ):
+        _assert_equal(coupled_x, standalone_x)
+    at_l = n_first - 1  # the output index at L
+    coupled_ts = torch.stack(coupled_outputs[offset : offset + _N_INNER], dim=1)
+    standalone_ts = output.data["TS"]
+    _assert_equal(coupled_ts[:, :at_l], standalone_ts[:, :at_l])
+    _assert_equal(coupled_ts[:, at_l + 1 :], standalone_ts[:, at_l + 1 :])
+    assert (coupled_ts[:, at_l] - standalone_ts[:, at_l]).abs().max() > 1.0

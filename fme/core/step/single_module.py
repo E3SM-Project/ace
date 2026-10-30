@@ -772,8 +772,9 @@ def step_with_adjustments(
 
     Returns:
         A ``StepOutput`` carrying the denormalized data at the next time step,
-        the updated per-sample state, and the corrector's per-variable
-        correction diagnostics.
+        the updated per-sample state, the corrector's per-variable correction
+        diagnostics, and, with an ocean, the surface temperature before the
+        ocean's prescription.
     """
     if prescribed_prognostic_names is None:
         prescribed_prognostic_names = []
@@ -842,7 +843,9 @@ def step_with_adjustments(
                 f"names: {sorted(overlap)}"
             )
 
+    unprescribed_surface_temperature: torch.Tensor | None = None
     if ocean is not None:
+        unprescribed_surface_temperature = output[ocean.surface_temperature_name]
         output = ocean(input, output, next_step_input_data)
     for name in prescribed_prognostic_names:
         if name in next_step_input_data:
@@ -851,6 +854,9 @@ def step_with_adjustments(
             raise ValueError(
                 f"prescribed_prognostic_name '{name}' not in next_step_input_data"
             )
+        if ocean is not None and name == ocean.surface_temperature_name:
+            # the overwrite replaces the ocean's prescription as well
+            unprescribed_surface_temperature = output[name]
     # A prescribed overwrite replaces the output with the prescribed value, so the
     # corrector's delta for that variable no longer describes the returned output.
     # Drop prescribed names from the reported delta (a no-op for names the
@@ -867,4 +873,5 @@ def step_with_adjustments(
         output=output,
         stepper_state=stepper_state,
         corrector_diagnostics=diagnostics,
+        unprescribed_surface_temperature=unprescribed_surface_temperature,
     )

@@ -1114,6 +1114,12 @@ class CoupledStepper:
         """Prescribe the initial condition SST state on the surface_temperature
         initial condition field.
 
+        After the first window, the initial condition is the previous window's
+        last output, already prescribed with the previous window's SST; its
+        stepper state carries the atmosphere's surface temperature from before
+        that prescription, which is what the new SST is blended into, so the
+        initial condition equals a standalone rollout's state at that time.
+
         atmos_ic_state: The atmosphere prognostic state to be updated.
         forcing_ic_state: The corresponding forcing state at the same time,
             which should be output from _get_atmosphere_forcings.
@@ -1130,6 +1136,40 @@ class CoupledStepper:
                 labels=forcing_ic_batch.labels,
                 stepper_state=prescribed.stepper_state,
             )
+        )
+
+    @staticmethod
+    def _with_unprescribed_surface_temperature(
+        atmos_result: StepOutput, optimizer: OptimizationABC
+    ) -> StepperState | None:
+        """The atmosphere step's stepper state, carrying the step's surface
+        temperature from before the SST prescription, so that when the step
+        ends a window the next window's initial condition is blended with the
+        new SST from it (see ``Stepper.prescribe_ic_sst``) and a restart
+        written at the window end keeps it.
+
+        Under gradient accumulation it is detached, as the initial condition
+        built from the step's output is.
+
+        Raises:
+            ValueError: if the step returned none. The coupled atmosphere always
+                has an ocean, so a step type that drops it would otherwise
+                silently re-prescribe the previous window's prescribed output.
+        """
+        unprescribed = atmos_result.unprescribed_surface_temperature
+        if unprescribed is None:
+            raise ValueError(
+                "The atmosphere step returned no unprescribed surface "
+                "temperature, which the coupler needs to prescribe the next "
+                "window's initial condition; the step type must pass it "
+                "through in its StepOutput."
+            )
+        (unprescribed,) = optimizer.detach_if_using_gradient_accumulation(
+            {"unprescribed_surface_temperature": unprescribed}
+        ).values()
+        return dataclasses.replace(
+            atmos_result.stepper_state or StepperState(),
+            unprescribed_surface_temperature=unprescribed,
         )
 
     def _forcings_from_ocean_with_ocean_fraction(
@@ -1323,7 +1363,9 @@ class CoupledStepper:
                 atmos_step_num = i_outer * self.n_inner_steps + i_inner
                 atmos_result = next(atmos_generator)
                 atmos_step = atmos_result.output
-                atmos_stepper_state = atmos_result.stepper_state
+                atmos_stepper_state = self._with_unprescribed_surface_temperature(
+                    atmos_result, optimizer
+                )
                 yield ComponentStepPrediction(
                     realm="atmosphere",
                     data=atmos_step,

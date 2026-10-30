@@ -115,3 +115,69 @@ def test_sst_prescribed_round_trips_and_is_kept_by_transforms():
     assert state.to_device().sst_prescribed
     assert state.select_sample_slice(slice(0, 1)).sst_prescribed
     assert state.broadcast_ensemble(2).sst_prescribed
+
+
+def test_unprescribed_surface_temperature_round_trips_and_follows_samples():
+    """unprescribed_surface_temperature is a per-sample field: it survives
+    serialization, follows the sample/ensemble transforms, and an unset field
+    adds nothing to the state dict."""
+    assert "unprescribed_surface_temperature" not in StepperState().to_state_dict()
+    assert "unprescribed_surface_temperature" in StepperState.per_sample_state_keys()
+    temperature = torch.randn(3, 4, 8)
+    state = StepperState(unprescribed_surface_temperature=temperature)
+    assert state.sample_dim_size() == 3
+    restored = StepperState.from_state_dict(state.to_state_dict())
+    assert restored.unprescribed_surface_temperature is not None
+    torch.testing.assert_close(restored.unprescribed_surface_temperature, temperature)
+    assert StepperState.from_state_dict({}).unprescribed_surface_temperature is None
+    for transformed in (state.to_cpu(), state.to_device()):
+        assert transformed.unprescribed_surface_temperature is not None
+        torch.testing.assert_close(
+            transformed.unprescribed_surface_temperature.cpu(), temperature
+        )
+    selected = state.select_sample_slice(slice(1, 3))
+    assert selected.unprescribed_surface_temperature is not None
+    torch.testing.assert_close(
+        selected.unprescribed_surface_temperature, temperature[1:3]
+    )
+    broadcast = state.broadcast_ensemble(2)
+    assert broadcast.unprescribed_surface_temperature is not None
+    torch.testing.assert_close(
+        broadcast.unprescribed_surface_temperature,
+        torch.repeat_interleave(temperature, 2, dim=0),
+    )
+
+
+def test_merge_samples_only_merges_states_without_per_rank_content():
+    """States holding only the unprescribed surface temperature concatenate
+    along samples in order; any other content keeps the per-rank layout."""
+    first, second = torch.zeros(1, 2, 3), torch.ones(2, 2, 3)
+    merged = StepperState.merge_samples(
+        [
+            StepperState(unprescribed_surface_temperature=first),
+            StepperState(unprescribed_surface_temperature=second),
+        ]
+    )
+    assert merged is not None
+    assert merged.unprescribed_surface_temperature is not None
+    torch.testing.assert_close(
+        merged.unprescribed_surface_temperature, torch.cat([first, second])
+    )
+    for other in (
+        StepperState(),
+        StepperState(unprescribed_surface_temperature=second, sst_prescribed=True),
+        StepperState(
+            unprescribed_surface_temperature=second,
+            random_state=_make_random_state(0),
+        ),
+        StepperState(
+            unprescribed_surface_temperature=second,
+            corrector_state=CorrectorState(global_dry_air_mass=torch.ones(2, 1, 1)),
+        ),
+    ):
+        assert (
+            StepperState.merge_samples(
+                [StepperState(unprescribed_surface_temperature=first), other]
+            )
+            is None
+        )

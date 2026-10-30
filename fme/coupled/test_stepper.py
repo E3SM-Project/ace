@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import fme
-from fme.ace.data_loading.batch_data import BatchData
+from fme.ace.data_loading.batch_data import BatchData, PrognosticState
 from fme.ace.stepper import StepperConfig
 from fme.ace.testing import get_batch_data
 from fme.core.coordinates import (
@@ -31,6 +31,8 @@ from fme.core.random_state import RandomState
 from fme.core.registry.corrector import CorrectorSelector
 from fme.core.registry.module import ModuleSelector
 from fme.core.spatial_mask_provider import SpatialMaskProvider
+from fme.core.step.multi_call import MultiCallConfig
+from fme.core.step.output import StepOutput
 from fme.core.step.single_module import SingleModuleStepConfig
 from fme.core.step.step import StepSelector
 from fme.core.testing import trivial_network_and_loss_normalization
@@ -1317,6 +1319,7 @@ def get_stepper_config(
     ocean_next_step_forcing_names: list[str] | None = None,
     atmosphere_sea_surface_temperature_name: str | None = None,
     atmosphere_interpolate_sst: bool = False,
+    atmosphere_multi_call: MultiCallConfig | None = None,
 ):
     # CoupledStepper requires that both component datasets include prognostic
     # surface temperature variables and that the atmosphere data includes an
@@ -1346,35 +1349,42 @@ def get_stepper_config(
     if atmosphere_corrector is None:
         atmosphere_corrector = AtmosphereCorrectorConfig()
 
+    atmosphere_step = StepSelector(
+        type="single_module",
+        config=dataclasses.asdict(
+            SingleModuleStepConfig(
+                builder=atmosphere_builder,
+                in_names=atmosphere_in_names,
+                out_names=atmosphere_out_names,
+                prescribed_prognostic_names=atmosphere_prescribed,
+                normalization=trivial_network_and_loss_normalization(atmos_norm_names),
+                ocean=OceanConfig(
+                    surface_temperature_name=sfc_temp_name_in_atmosphere_data,
+                    ocean_fraction_name=ocean_fraction_name,
+                    interpolate=atmosphere_interpolate_sst,
+                    sea_surface_temperature_name=(
+                        atmosphere_sea_surface_temperature_name
+                    ),
+                ),
+                input_dropout=atmosphere_input_dropout,
+                corrector=atmosphere_corrector,
+            ),
+        ),
+    )
+    if atmosphere_multi_call is not None:
+        atmosphere_step = StepSelector(
+            type="multi_call",
+            config={
+                "wrapped_step": dataclasses.asdict(atmosphere_step),
+                "config": dataclasses.asdict(atmosphere_multi_call),
+                "include_multi_call_in_loss": False,
+            },
+        )
+
     config = CoupledStepperConfig(
         atmosphere=ComponentConfig(
             timedelta=atmosphere_timedelta,
-            stepper=StepperConfig(
-                step=StepSelector(
-                    type="single_module",
-                    config=dataclasses.asdict(
-                        SingleModuleStepConfig(
-                            builder=atmosphere_builder,
-                            in_names=atmosphere_in_names,
-                            out_names=atmosphere_out_names,
-                            prescribed_prognostic_names=atmosphere_prescribed,
-                            normalization=trivial_network_and_loss_normalization(
-                                atmos_norm_names
-                            ),
-                            ocean=OceanConfig(
-                                surface_temperature_name=sfc_temp_name_in_atmosphere_data,
-                                ocean_fraction_name=ocean_fraction_name,
-                                interpolate=atmosphere_interpolate_sst,
-                                sea_surface_temperature_name=(
-                                    atmosphere_sea_surface_temperature_name
-                                ),
-                            ),
-                            input_dropout=atmosphere_input_dropout,
-                            corrector=atmosphere_corrector,
-                        ),
-                    ),
-                ),
-            ),
+            stepper=StepperConfig(step=atmosphere_step),
         ),
         ocean=ComponentConfig(
             timedelta=ocean_timedelta,
@@ -1421,6 +1431,8 @@ def get_stepper_and_batch(
     atmosphere_input_dropout: VariableMaskingConfig | None = None,
     atmosphere_sea_surface_temperature_name: str | None = None,
     atmosphere_interpolate_sst: bool = False,
+    atmosphere_prescribed_prognostic_names: list[str] | None = None,
+    atmosphere_multi_call: MultiCallConfig | None = None,
 ):
     all_ocean_names = set(ocean_in_names + ocean_out_names)
     all_atmos_names = set(atmosphere_in_names + atmosphere_out_names)
@@ -1458,6 +1470,8 @@ def get_stepper_and_batch(
         atmosphere_input_dropout=atmosphere_input_dropout,
         atmosphere_sea_surface_temperature_name=atmosphere_sea_surface_temperature_name,
         atmosphere_interpolate_sst=atmosphere_interpolate_sst,
+        atmosphere_prescribed_prognostic_names=atmosphere_prescribed_prognostic_names,
+        atmosphere_multi_call=atmosphere_multi_call,
     )
     dataset_info = CoupledDatasetInfoBuilder(
         vcoord=coupled_data.vertical_coord
@@ -2148,20 +2162,252 @@ def test_predict_paired_passes_sst_by_name():
     ]
     torch.testing.assert_close(window_sst[1], 2 * window_sst[0])
     prediction = paired_data.atmosphere_data.prediction["sfc_temp"]
-    state = data.atmosphere_data.data["sfc_temp"][:, 0]
+    # the surface temperature before the SST prescription: the data's at the
+    # first initial condition, then the atmosphere module's predictions
+    unprescribed = data.atmosphere_data.data["sfc_temp"][:, 0]
     for i_outer in range(2):
         sst = window_sst[i_outer]
-        # window-start re-prescription of the initial condition
-        state = _blend(frac[:, 2 * i_outer], sst, state)
+        # window-start prescription of the initial condition
+        state = _blend(frac[:, 2 * i_outer], sst, unprescribed)
         for i_inner in range(2):
             step = 2 * i_outer + i_inner
             # the atmosphere module adds one to its surface temperature input
-            state = _blend(frac[:, step + 1], sst, state + 1)
+            unprescribed = state + 1
+            state = _blend(frac[:, step + 1], sst, unprescribed)
             torch.testing.assert_close(prediction[:, step], state)
 
 
 def _blend(fraction: torch.Tensor, sst: torch.Tensor, other: torch.Tensor):
     return fraction * sst + (1 - fraction) * other
+
+
+class _ConstantSurfaceTemperature(torch.nn.Module):
+    """Records each input and predicts 7 for both outputs (the surface
+    temperature and a diagnostic), so the unprescribed surface temperature is 7
+    at every step."""
+
+    def __init__(self):
+        super().__init__()
+        self.inputs: list[torch.Tensor] = []
+
+    def forward(self, x):
+        self.inputs.append(x.clone())
+        return torch.full_like(x[:, :2], 7.0)
+
+
+def _prescribe(
+    interpolate: bool, fraction: torch.Tensor, sst: torch.Tensor, other: torch.Tensor
+) -> torch.Tensor:
+    if interpolate:
+        return _blend(fraction, sst, other)
+    return torch.where(torch.round(fraction) == 1, sst, other)
+
+
+def _two_window_sst_coupler(**kwargs):
+    """A coupler over two windows of two atmosphere steps whose ocean predicts
+    its SST plus one, with uniform random ocean fractions, its initial
+    condition, and its data."""
+
+    class Ocean(torch.nn.Module):
+        def forward(self, x):
+            # in: [sst, a_diag]; out: [sst + 1]
+            return x[:, :1] + 1
+
+    coupler, coupled_data, _, _ = get_stepper_and_batch(
+        ocean_in_names=["sst", "a_diag"],
+        ocean_out_names=["sst"],
+        atmosphere_in_names=["sfc_temp", "ocean_frac"],
+        atmosphere_out_names=["sfc_temp", "a_diag"],
+        n_forward_times_ocean=2,
+        n_forward_times_atmosphere=4,
+        n_samples=3,
+        sfc_temp_name_in_atmosphere_data="sfc_temp",
+        ocean_fraction_name="ocean_frac",
+        ocean_builder=ModuleSelector(type="prebuilt", config={"module": Ocean()}),
+        **kwargs,
+    )
+    data = coupled_data.data
+    data.atmosphere_data.data["ocean_frac"].uniform_()
+    ic = CoupledPrognosticState(
+        atmosphere_data=data.atmosphere_data.get_start(
+            coupler.atmosphere.prognostic_names, n_ic_timesteps=1
+        ),
+        ocean_data=data.ocean_data.get_start(
+            coupler.ocean.prognostic_names, n_ic_timesteps=1
+        ),
+    )
+    return coupler, ic, data
+
+
+def _recorded_inputs(coupler: CoupledStepper) -> list[torch.Tensor]:
+    module = coupler.atmosphere.modules[0].module  # the module is wrapped
+    assert isinstance(module, _ConstantSurfaceTemperature)
+    return module.inputs
+
+
+@pytest.mark.parametrize(
+    "passes_sst_by_name, interpolate, multi_call",
+    [
+        pytest.param(True, True, False, id="sst_by_name"),
+        pytest.param(False, True, False, id="sst_renamed"),
+        pytest.param(True, False, False, id="no_interpolate"),
+        pytest.param(True, True, True, id="multi_call"),
+    ],
+)
+def test_window_start_prescribes_the_unprescribed_surface_temperature(
+    passes_sst_by_name: bool, interpolate: bool, multi_call: bool
+):
+    """The coupler blends the new SST into a window's initial condition from the
+    atmosphere's unprescribed surface temperature at that time, not from the
+    previous window's last output, which is already blended with the old SST."""
+    torch.manual_seed(0)
+    coupler, ic, data = _two_window_sst_coupler(
+        atmosphere_builder=ModuleSelector(
+            type="prebuilt", config={"module": _ConstantSurfaceTemperature()}
+        ),
+        atmosphere_sea_surface_temperature_name="sst" if passes_sst_by_name else None,
+        atmosphere_interpolate_sst=interpolate,
+        atmosphere_multi_call=(
+            MultiCallConfig(
+                forcing_name="ocean_frac",
+                forcing_multipliers={"_doubled": 2.0},
+                output_names=["a_diag"],
+            )
+            if multi_call
+            else None
+        ),
+    )
+    paired_data, _ = coupler.predict_paired(initial_condition=ic, forcing=data)
+    inputs = _recorded_inputs(coupler)
+    # a multi-call step calls the module again after the wrapped call
+    calls_per_step = 2 if multi_call else 1
+    assert len(inputs) == 4 * calls_per_step
+    window_start_input = inputs[2 * calls_per_step][:, 0]  # surface temperature
+
+    fraction = data.atmosphere_data.data["ocean_frac"][:, 2]
+    sst = paired_data.ocean_data.prediction["sst"][:, 0]
+    old_sst = data.ocean_data.data["sst"][:, 0]
+    unprescribed = torch.full_like(sst, 7.0)
+    # the window's last output is blended with the old SST
+    torch.testing.assert_close(
+        paired_data.atmosphere_data.prediction["sfc_temp"][:, 1],
+        _prescribe(interpolate, fraction, old_sst, unprescribed),
+    )
+    # the next window's initial condition blends the new SST once
+    torch.testing.assert_close(
+        window_start_input, _prescribe(interpolate, fraction, sst, unprescribed)
+    )
+
+
+def test_window_start_blends_a_prescribed_surface_temperature():
+    """When the surface temperature is also a prescribed prognostic, the
+    temperature carried to the window start is the prescribed data, which the
+    window start blends with the new SST (a standalone rollout would keep the
+    data unblended)."""
+    torch.manual_seed(0)
+    coupler, ic, data = _two_window_sst_coupler(
+        atmosphere_builder=ModuleSelector(
+            type="prebuilt", config={"module": _ConstantSurfaceTemperature()}
+        ),
+        atmosphere_sea_surface_temperature_name="sst",
+        atmosphere_interpolate_sst=True,
+        atmosphere_prescribed_prognostic_names=["sfc_temp"],
+    )
+    paired_data, _ = coupler.predict_paired(initial_condition=ic, forcing=data)
+    data_temperature = data.atmosphere_data.data["sfc_temp"][:, 2]
+    torch.testing.assert_close(
+        paired_data.atmosphere_data.prediction["sfc_temp"][:, 1], data_temperature
+    )
+    torch.testing.assert_close(
+        _recorded_inputs(coupler)[2][:, 0],
+        _blend(
+            data.atmosphere_data.data["ocean_frac"][:, 2],
+            paired_data.ocean_data.prediction["sst"][:, 0],
+            data_temperature,
+        ),
+    )
+
+
+def test_coupler_rejects_a_step_without_unprescribed_surface_temperature():
+    """A step type that drops the unprescribed surface temperature fails loudly
+    rather than silently re-prescribing the window's prescribed output."""
+    with pytest.raises(ValueError, match="no unprescribed surface temperature"):
+        CoupledStepper._with_unprescribed_surface_temperature(
+            StepOutput(output={}), NullOptimization()
+        )
+
+
+def _through_restart_file(state: PrognosticState) -> PrognosticState:
+    batch = state.as_batch_data()
+    return PrognosticState(
+        BatchData.from_xarray_dataset(batch.to_xarray_dataset()).to_device()
+    )
+
+
+def test_rollout_resumed_from_a_restart_equals_one_rollout():
+    """The window-end state written to and read back from a restart file
+    carries the unprescribed surface temperature, so a rollout resumed from it
+    blends the next window's initial condition as one uninterrupted rollout."""
+    torch.manual_seed(0)
+    coupler, ic, data = _two_window_sst_coupler(
+        atmosphere_sea_surface_temperature_name="sst",
+        atmosphere_interpolate_sst=True,
+    )
+    single, _ = coupler.predict_paired(initial_condition=ic, forcing=data)
+    _, end = coupler.predict_paired(initial_condition=ic, forcing=_window(data, 0))
+    restart = CoupledPrognosticState(
+        atmosphere_data=_through_restart_file(end.atmosphere_data),
+        ocean_data=_through_restart_file(end.ocean_data),
+    )
+    stepper_state = restart.atmosphere_data.as_batch_data().stepper_state
+    assert stepper_state is not None
+    assert stepper_state.unprescribed_surface_temperature is not None
+    resumed, _ = coupler.predict_paired(
+        initial_condition=restart, forcing=_window(data, 1)
+    )
+    torch.testing.assert_close(
+        resumed.atmosphere_data.prediction["sfc_temp"],
+        single.atmosphere_data.prediction["sfc_temp"][:, 2:],
+    )
+
+
+def _window(data: CoupledBatchData, i: int) -> CoupledBatchData:
+    """The data of coupled window i of a two-window coupler."""
+    return CoupledBatchData(
+        ocean_data=data.ocean_data.select_time_slice(slice(i, i + 2)),
+        atmosphere_data=data.atmosphere_data.select_time_slice(slice(2 * i, 2 * i + 3)),
+    )
+
+
+def test_standalone_rollout_from_a_coupled_restart_drops_its_temperature():
+    """A standalone rollout from a coupled restart blends its initial condition
+    from the carried temperature once, and its end state does not carry a
+    temperature that describes only the initial condition."""
+    torch.manual_seed(0)
+    coupler, ic, data = _two_window_sst_coupler(
+        atmosphere_sea_surface_temperature_name="sst",
+        atmosphere_interpolate_sst=True,
+    )
+    _, end = coupler.predict_paired(initial_condition=ic, forcing=_window(data, 0))
+    restart = _through_restart_file(end.atmosphere_data)
+    restart_state = restart.as_batch_data().stepper_state
+    assert restart_state is not None
+    unprescribed = restart_state.unprescribed_surface_temperature
+    assert unprescribed is not None
+    window = _window(data, 1).atmosphere_data
+    sst = torch.rand_like(window.data["ocean_frac"])
+    forcing = dataclasses.replace(window, data={**window.data, "sst": sst})
+    atmosphere = coupler.atmosphere
+    ic_state = atmosphere.prescribe_rollout_ic_sst(restart, forcing)
+    torch.testing.assert_close(
+        ic_state.as_batch_data().data["sfc_temp"][:, 0],
+        _blend(window.data["ocean_frac"][:, 0], sst[:, 0], unprescribed),
+    )
+    _, end_state = atmosphere.predict(restart, forcing)
+    end_stepper_state = end_state.as_batch_data().stepper_state
+    assert end_stepper_state is not None
+    assert end_stepper_state.unprescribed_surface_temperature is None
+    assert end_stepper_state.sst_prescribed
 
 
 def test_predict_paired_threads_stepper_state():

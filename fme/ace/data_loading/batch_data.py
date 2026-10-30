@@ -536,18 +536,23 @@ class BatchData:
         """Check that the run's requirements are consistent with this loaded
         full-state initial condition.
 
-        A full-state restart already had its prognostic names, labels, and
-        ensemble broadcast applied before it was saved, so on load we validate
-        rather than re-derive: the requirements must agree with what was saved,
-        and a mismatch is an error (never a silent re-application).
+        A full-state restart already had its prognostic names and labels
+        applied before it was saved, so on load we validate rather than
+        re-derive: the requirements must agree with what was saved, and a
+        mismatch is an error (never a silent re-application). A state
+        representing a single ensemble member (``n_ensemble == 1``, as every
+        state read from a file is, since ``n_ensemble`` is not serialized) may
+        be broadcast to ``requirements.n_ensemble`` members by the caller, like
+        a plain initial condition; a state that already represents several
+        members cannot be re-broadcast.
 
         Raises:
             ValueError: if any of ``requirements.prognostic_names`` is absent
                 from ``data``; if ``requirements.labels`` is given but does not
                 match the loaded labels (including the loaded-None case); or if
-                ``requirements.n_ensemble`` differs from the loaded state (a
-                full-state restart cannot be re-broadcast - its sample dimension
-                already carries the ensemble).
+                the loaded state represents ``n_ensemble > 1`` members and
+                ``requirements.n_ensemble`` differs from it (its sample
+                dimension already carries the ensemble).
         """
         missing = [
             name for name in requirements.prognostic_names if name not in self.data
@@ -568,7 +573,7 @@ class BatchData:
                     f"Config labels {list(requirements.labels)} do not match the "
                     f"loaded initial condition's labels {self.labels.names}."
                 )
-        if requirements.n_ensemble != self.n_ensemble:
+        if self.n_ensemble != 1 and requirements.n_ensemble != self.n_ensemble:
             raise ValueError(
                 f"Requested n_ensemble={requirements.n_ensemble} but the loaded "
                 f"full-state initial condition represents "
@@ -997,7 +1002,9 @@ class BatchData:
         """Gather data-parallel shards to root along the sample dimension.
 
         Returns a CPU ``GatheredBatchData`` on the data-parallel root
-        (preserving per-rank random states), ``None`` on other
+        (preserving per-rank random states), or a CPU ``BatchData`` with one
+        merged stepper state when the ranks' states are per-sample only (see
+        ``StepperState.merge_samples``), ``None`` on other
         data-parallel ranks.  When there is only one data-parallel rank,
         returns ``self`` unchanged.
 
@@ -1053,13 +1060,6 @@ class BatchData:
         else:
             gathered_labels = None
 
-        if gathered_parts[0]["stepper_state"] is not None:
-            gathered_stepper_state: GatheredStepperState | None = GatheredStepperState(
-                states=[p["stepper_state"] for p in gathered_parts]
-            )
-        else:
-            gathered_stepper_state = None
-
         first_mask = gathered_parts[0]["data_mask"]
         if first_mask is not None:
             gathered_mask = {
@@ -1068,6 +1068,29 @@ class BatchData:
             }
         else:
             gathered_mask = None
+
+        rank_states = [p["stepper_state"] for p in gathered_parts]
+        if rank_states[0] is not None:
+            merged_state = StepperState.merge_samples(rank_states)
+            if merged_state is not None:
+                # per-sample state only: gathered like the data, so the restart
+                # keeps the single-rank layout and any number of ranks can
+                # resume from it, as without stepper state
+                return BatchData.new_on_cpu(
+                    data=gathered_data,
+                    time=gathered_time,
+                    epoch=self.epoch,
+                    labels=gathered_labels,
+                    horizontal_dims=self.horizontal_dims,
+                    n_ensemble=self.n_ensemble,
+                    data_mask=gathered_mask,
+                    stepper_state=merged_state,
+                )
+            gathered_stepper_state: GatheredStepperState | None = GatheredStepperState(
+                states=rank_states
+            )
+        else:
+            gathered_stepper_state = None
 
         return GatheredBatchData(
             data=gathered_data,

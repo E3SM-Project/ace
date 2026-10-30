@@ -326,14 +326,15 @@ class MultiCallStep(StepABC):
         wrapped = self._wrapped_step.step(args=args, wrapper=wrapper)
         output = wrapped.output
         if self._multi_call is not None:
-            # The multi-call's own state and diagnostics are discarded; only the
-            # wrapped step's are carried.
+            # The multi-call's own state, diagnostics and unprescribed surface
+            # temperature are discarded; only the wrapped step's are carried.
             multi_called = self._multi_call.step(args=args, wrapper=wrapper)
             output = {**multi_called.output, **output}
         return StepOutput(
             output=output,
             stepper_state=wrapped.stepper_state,
             corrector_diagnostics=wrapped.corrector_diagnostics,
+            unprescribed_surface_temperature=wrapped.unprescribed_surface_temperature,
         )
 
     def get_state(self) -> dict[str, Any]:

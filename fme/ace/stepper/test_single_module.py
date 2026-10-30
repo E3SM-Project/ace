@@ -4177,3 +4177,35 @@ def test_load_stepper_uses_stepper_weights_by_default(tmp_path: pathlib.Path):
     stepper = load_stepper(path)
 
     assert_parameters_equal(stepper.modules, stepper_weights)
+
+
+def test_step_masks_unprescribed_surface_temperature_like_the_output():
+    """The surface temperature from before the SST prescription, which the
+    coupler carries to a window start, is masked like the output."""
+    config = _get_stepper_config(
+        ["a", "b"], ["a", "b"], ocean_config=SST_FIELD_OCEAN_CONFIG
+    )
+    device = fme.get_device()
+    mask = torch.ones(4, 8, device=device)
+    mask[0] = 0.0
+    stepper = config.get_stepper(
+        get_dataset_info(spatial_mask_provider=SpatialMaskProvider({"mask_a": mask}))
+    )
+    shape = (2, 4, 8)
+    input_data = {
+        "a": torch.rand(shape, device=device),
+        "b": torch.rand(shape, device=device),
+    }
+    next_step = {
+        "mask": torch.rand(shape, device=device),
+        "sst": torch.rand(shape, device=device),
+    }
+    result = stepper.step(
+        StepArgs(input=input_data, next_step_input_data=next_step, labels=None)
+    )
+    unprescribed = result.unprescribed_surface_temperature
+    assert unprescribed is not None
+    # the module adds one; the output masker fills NaN where the mask is 0
+    expected = torch.where(mask == 0, torch.nan, input_data["a"] + 1)
+    torch.testing.assert_close(unprescribed, expected, equal_nan=True)
+    assert torch.isnan(result.output["a"][:, 0]).all()

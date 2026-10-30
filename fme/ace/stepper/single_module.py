@@ -973,6 +973,19 @@ class Stepper:
         The coupler calls this at each coupled window start; a standalone
         rollout goes through ``prescribe_rollout_ic_sst``.
 
+        When the initial condition's stepper state carries the surface
+        temperature predicted for its last time before the prescription
+        (``StepperState.unprescribed_surface_temperature``, attached by the
+        coupler at each step), the SST is blended into that one instead: the
+        state's own surface temperature already carries the previous window's
+        SST, and blending it again would leave the old SST at cells the new
+        prescription does not fully overwrite. Blending is then idempotent, and
+        the result equals a standalone rollout's state at that time, except
+        when the surface temperature is also a prescribed prognostic: then the
+        carried temperature is the prescribed data, which this blends with the
+        SST while a standalone rollout keeps the data unblended (as before the
+        carried temperature existed).
+
         Args:
             initial_condition: The initial condition to update.
             forcing: Forcing data whose first ``n_ic_timesteps`` times are
@@ -987,9 +1000,29 @@ class Stepper:
                 "condition SST cannot be prescribed: "
                 f"{ic.time.values} and {forcing_ic.time.values}."
             )
+        gen_data = ic.data
+        unprescribed = (
+            None
+            if ic.stepper_state is None
+            else ic.stepper_state.unprescribed_surface_temperature
+        )
+        if unprescribed is not None:
+            name = self._step_obj.surface_temperature_name
+            assert name is not None  # a step that prescribes SST has one
+            surface_temperature = gen_data[name]
+            gen_data = {
+                **gen_data,
+                name: torch.cat(
+                    [
+                        surface_temperature[:, :-1],
+                        unprescribed.unsqueeze(self.TIME_DIM),
+                    ],
+                    dim=self.TIME_DIM,
+                ),
+            }
         data = self.prescribe_sst(
             mask_data=forcing_ic.data,
-            gen_data=ic.data,
+            gen_data=gen_data,
             target_data=forcing_ic.data,
         )
         return PrognosticState(dataclasses.replace(ic, data=data))
@@ -1188,7 +1221,8 @@ class Stepper:
         Returns:
             A ``StepOutput`` carrying the denormalized data at the next time
             step, the per-sample state to thread into the next call (or
-            ``None``), and the corrector's per-variable correction diagnostics,
+            ``None``), the corrector's per-variable correction diagnostics and,
+            with an ocean, the surface temperature before the SST prescription,
             spatially masked consistently with the output.
         """
         args = args.apply_input_process_func(self._input_process_func)
@@ -1197,12 +1231,20 @@ class Stepper:
         )
         with use_generator(None if random_state is None else random_state.generator):
             result = self._step_obj.step(args=args, wrapper=wrapper)
+        unprescribed_surface_temperature = result.unprescribed_surface_temperature
+        if unprescribed_surface_temperature is not None:
+            name = self._step_obj.surface_temperature_name
+            assert name is not None  # a step with an ocean has one
+            unprescribed_surface_temperature = self._output_masking(
+                {name: unprescribed_surface_temperature}
+            )[name]
         return StepOutput(
             output=self._output_masking(result.output),
             stepper_state=result.stepper_state,
             corrector_diagnostics=result.corrector_diagnostics.apply_output_masking(
                 self._output_masking
             ),
+            unprescribed_surface_temperature=unprescribed_surface_temperature,
         )
 
     def get_prediction_generator(
@@ -1263,6 +1305,14 @@ class Stepper:
         stepper_state: StepperState | None = None,
     ) -> Generator[StepOutput, None, None]:
         state = {k: ic_dict[k].squeeze(self.TIME_DIM) for k in ic_dict}
+        if (
+            stepper_state is not None
+            and stepper_state.unprescribed_surface_temperature is not None
+        ):
+            # it describes the initial condition only, not the predicted states
+            stepper_state = dataclasses.replace(
+                stepper_state, unprescribed_surface_temperature=None
+            )
         for step in range(n_forward_steps):
             input_forcing = {
                 k: (

@@ -1664,11 +1664,19 @@ def test_validate_initial_condition_raises_on_labels_provided_but_none_saved():
 
 
 def test_validate_initial_condition_raises_on_n_ensemble_mismatch():
-    batch = _restart_batch(n_ensemble=1)
+    batch = _restart_batch(n_samples=4, n_ensemble=2)
     with pytest.raises(ValueError, match="cannot be re-broadcast"):
         batch.validate_initial_condition(
-            InitialConditionRequirements(["prog"], n_ensemble=2)
+            InitialConditionRequirements(["prog"], n_ensemble=3)
         )
+
+
+def test_validate_initial_condition_accepts_a_single_member_for_any_ensemble():
+    """A state representing one member can be broadcast to an ensemble."""
+    batch = _restart_batch(n_ensemble=1)
+    batch.validate_initial_condition(
+        InitialConditionRequirements(["prog"], n_ensemble=2)
+    )
 
 
 def test_non_per_sample_reserved_var_not_subselected_when_length_matches_samples():
@@ -2043,6 +2051,34 @@ class TestDataParallelGather:
                 mass = rank_state.corrector_state.global_dry_air_mass
                 assert mass is not None
                 torch.testing.assert_close(mass, torch.full((1, 1, 1), float(r)))
+
+    def test_merges_per_sample_only_stepper_state(self):
+        """A state holding only the unprescribed surface temperature is gathered
+        like the data, so the restart keeps the single-rank layout."""
+        dist = Distributed.get_instance()
+        rank = dist.data_parallel_rank
+        n = dist.total_data_parallel_ranks
+        local = BatchData.new_on_cpu(
+            data={"x": torch.zeros(1, 1, 2, 3)},
+            time=xr.DataArray(
+                np.array([[cftime.DatetimeProlepticGregorian(2000, 1, 1)]]),
+                dims=["sample", "time"],
+            ),
+            stepper_state=StepperState(
+                unprescribed_surface_temperature=torch.full((1, 2, 3), float(rank))
+            ),
+        )
+        result = local.data_parallel_gather(dist)
+        if dist.is_data_parallel_root():
+            assert isinstance(result, BatchData)
+            assert result.stepper_state is not None
+            temperature = result.stepper_state.unprescribed_surface_temperature
+            assert temperature is not None
+            torch.testing.assert_close(
+                temperature,
+                torch.arange(n, dtype=torch.float32)[:, None, None].expand(n, 2, 3),
+            )
+            assert not BatchData.dataset_has_gathered_state(result.to_xarray_dataset())
 
     def test_none_extras_stay_none(self):
         dist = Distributed.get_instance()

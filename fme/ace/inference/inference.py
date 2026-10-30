@@ -148,11 +148,16 @@ def _initial_condition_from_state(
     """Build the IC from a full-state restart (embedded ``BatchData`` state).
 
     Rebuilds the whole ``BatchData`` and validates - does not re-derive - that
-    the requirements agree with what was saved; the prognostic names, labels,
-    and ensemble broadcast were already applied before the restart was written.
+    the requirements agree with what was saved; the prognostic names and labels
+    were already applied before the restart was written. A state representing
+    one ensemble member is broadcast to ``requirements.n_ensemble`` members, its
+    stepper state included, as the plain path broadcasts its data (e.g. an
+    ensemble of hindcasts from one coupled restart).
     """
     batch_data = BatchData.from_xarray_dataset(ds)
     batch_data.validate_initial_condition(requirements)
+    if batch_data.n_ensemble != requirements.n_ensemble:
+        batch_data = batch_data.broadcast_ensemble(n_ensemble=requirements.n_ensemble)
     return batch_data.get_start(requirements.prognostic_names, n_ic_timesteps=1)
 
 

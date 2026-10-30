@@ -256,6 +256,70 @@ def test_restart_files_as_initial_condition(tmp_path):
         assert restored_batch.stepper_state.random_state is not None
 
 
+def test_restart_files_as_ensemble_initial_condition(tmp_path):
+    """An ensemble can start from a coupled restart, whose atmosphere state
+    carries the unprescribed surface temperature: every member gets the
+    loaded state and temperature."""
+    n_samples, n_ensemble = 2, 3
+    time = xr.DataArray(
+        [[cftime.DatetimeProlepticGregorian(2000, 1, 2)]] * n_samples,
+        dims=["sample", "time"],
+    )
+    temperature = torch.rand(n_samples, 4, 8)
+    state = CoupledPrognosticState(
+        ocean_data=PrognosticState(
+            BatchData.new_on_cpu(
+                data={"o_prog": torch.rand(n_samples, 1, 4, 8)}, time=time
+            )
+        ),
+        atmosphere_data=PrognosticState(
+            BatchData.new_on_cpu(
+                data={"a_prog": torch.rand(n_samples, 1, 4, 8)},
+                time=time,
+                stepper_state=StepperState(
+                    unprescribed_surface_temperature=temperature
+                ),
+            )
+        ),
+    )
+    ocean_restart_path, atmosphere_restart_path = _write_coupled_restart(
+        tmp_path, state
+    )
+    config = CoupledInitialConditionConfig(
+        ocean=ComponentInitialConditionConfig(path=ocean_restart_path),
+        atmosphere=ComponentInitialConditionConfig(path=atmosphere_restart_path),
+    )
+    restored = config.get_initial_condition(
+        ocean_prognostic_names=["o_prog"],
+        atmosphere_prognostic_names=["a_prog"],
+        n_ensemble_per_ic=n_ensemble,
+    )
+
+    atmosphere = restored.atmosphere_data.as_batch_data()
+    assert atmosphere.n_ensemble == n_ensemble
+    assert atmosphere.stepper_state is not None
+    restored_temperature = atmosphere.stepper_state.unprescribed_surface_temperature
+    assert restored_temperature is not None
+    torch.testing.assert_close(
+        restored_temperature,
+        torch.repeat_interleave(temperature, n_ensemble, dim=0),
+        rtol=0,
+        atol=0,
+    )
+    for restored_component, written_component, name in [
+        (restored.ocean_data, state.ocean_data, "o_prog"),
+        (restored.atmosphere_data, state.atmosphere_data, "a_prog"),
+    ]:
+        torch.testing.assert_close(
+            restored_component.as_batch_data().data[name],
+            torch.repeat_interleave(
+                written_component.as_batch_data().data[name], n_ensemble, dim=0
+            ),
+            rtol=0,
+            atol=0,
+        )
+
+
 def test_restart_files_as_initial_condition_rejects_start_indices(tmp_path):
     ocean_restart_path, atmosphere_restart_path = _write_coupled_restart(
         tmp_path, _coupled_prognostic_state()
