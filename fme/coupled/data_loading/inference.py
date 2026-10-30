@@ -18,6 +18,7 @@ from fme.core.dataset.dummy import DummyDataset
 from fme.core.dataset.merged import MergedXarrayDataset
 from fme.core.dataset.properties import DatasetProperties
 from fme.core.dataset.time import TimeSlice
+from fme.core.dataset.time_augment import TimeAugmentDatasetConfig
 from fme.core.dataset.xarray import XarraySubset
 from fme.core.distributed import Distributed
 from fme.core.typing_ import Slice
@@ -214,10 +215,29 @@ class CoupledForcingDataLoaderConfig:
     ocean: ForcingDataLoaderConfig | None = None
     num_data_workers: int = 0
 
+    def __post_init__(self):
+        # A coupled run reads the raw data of each component; the coupler itself
+        # does the time alignment that TimeAugmentDatasetConfig emulates for
+        # standalone runs, so the coupled datasets take no such wrapper.
+        for name, loader in (("atmosphere", self.atmosphere), ("ocean", self.ocean)):
+            if loader is not None and isinstance(
+                loader.dataset, TimeAugmentDatasetConfig
+            ):
+                raise ValueError(
+                    f"The coupled {name} forcing dataset may not be a "
+                    "TimeAugmentDatasetConfig: coupled runs read each component's "
+                    "own data and the coupler aligns them in time."
+                )
+
     def build_inference_config(
         self,
         start_indices: ExplicitIndices,
     ):
+        atmosphere_dataset = self.atmosphere.dataset
+        ocean_dataset = None if self.ocean is None else self.ocean.dataset
+        # narrowed by __post_init__
+        assert not isinstance(atmosphere_dataset, TimeAugmentDatasetConfig)
+        assert not isinstance(ocean_dataset, TimeAugmentDatasetConfig)
         # the built loader takes ownership of its dataset configs and updates
         # the atmosphere subset in place to align it with the ocean start, so
         # hand out copies to leave this user-provided config untouched (e.g.
@@ -225,15 +245,15 @@ class CoupledForcingDataLoaderConfig:
         if self.ocean is None:
             return InferenceDataLoaderConfig(
                 dataset=CoupledDatasetWithOptionalOceanConfig(
-                    atmosphere=copy.deepcopy(self.atmosphere.dataset),
+                    atmosphere=copy.deepcopy(atmosphere_dataset),
                 ),
                 start_indices=start_indices,
                 num_data_workers=self.num_data_workers,
             )
         return InferenceDataLoaderConfig(
             dataset=CoupledDatasetWithOptionalOceanConfig(
-                atmosphere=copy.deepcopy(self.atmosphere.dataset),
-                ocean=copy.deepcopy(self.ocean.dataset),
+                atmosphere=copy.deepcopy(atmosphere_dataset),
+                ocean=copy.deepcopy(ocean_dataset),
             ),
             start_indices=start_indices,
             num_data_workers=self.num_data_workers,

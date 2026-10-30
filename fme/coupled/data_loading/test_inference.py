@@ -13,6 +13,7 @@ from fme.ace.data_loading.inference import (
     TimestampList,
 )
 from fme.ace.requirements import DataRequirements
+from fme.core.dataset.time_augment import TimeAugmentDatasetConfig
 from fme.core.dataset.xarray import XarrayDataConfig
 from fme.coupled.data_loading.batch_data import CoupledBatchData, CoupledPrognosticState
 from fme.coupled.data_loading.config import CoupledDatasetWithOptionalOceanConfig
@@ -426,4 +427,20 @@ def test_no_target_inference_with_n_repeats(tmp_path):
                 f"Value at first wraparound time ({first_wrap_time}) does not "
                 f"equal source value at {first_atmos_time_on_disk} (index 0)."
             ),
+        )
+
+
+def test_coupled_forcing_loader_rejects_time_augmented_dataset():
+    xarray = XarrayDataConfig(data_path="unused")
+    augmented = TimeAugmentDatasetConfig(
+        base=xarray, source=xarray, names=["x"], mode="hold"
+    )
+    with pytest.raises(ValueError, match="TimeAugmentDatasetConfig"):
+        CoupledForcingDataLoaderConfig(
+            atmosphere=ForcingDataLoaderConfig(dataset=augmented)
+        )
+    with pytest.raises(ValueError, match="TimeAugmentDatasetConfig"):
+        CoupledForcingDataLoaderConfig(
+            atmosphere=ForcingDataLoaderConfig(dataset=xarray),
+            ocean=ForcingDataLoaderConfig(dataset=augmented),
         )
