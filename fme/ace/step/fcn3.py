@@ -430,7 +430,7 @@ class FCN3Step(StepABC):
                 "The Ocean interface is missing but required to prescribe "
                 "sea surface temperature."
             )
-        return self.ocean.prescriber(mask_data, gen_data, target_data)
+        return self.ocean.prescribe_sst(mask_data, gen_data, target_data)
 
     @property
     def modules(self) -> nn.ModuleList:

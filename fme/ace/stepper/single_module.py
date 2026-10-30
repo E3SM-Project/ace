@@ -936,6 +936,14 @@ class Stepper:
     def ocean_fraction_name(self) -> str | None:
         return self._step_obj.ocean_fraction_name
 
+    @property
+    def sst_source_name(self) -> str | None:
+        """Name of the field the prescribed sea surface temperature is read from."""
+        ocean = self._config.get_ocean()
+        if ocean is None:
+            return None
+        return ocean.sst_source_name
+
     def prescribe_sst(
         self,
         mask_data: TensorMapping,
@@ -948,8 +956,9 @@ class Stepper:
         Args:
             mask_data: Source for the prescriber mask field.
             gen_data: Contains the generated surface temperature field.
-            target_data: Contains the target surface temperature that will
-                be prescribed onto the generated one according to the mask.
+            target_data: Contains the sea surface temperature, under
+                ``sst_source_name``, that will be prescribed onto the generated
+                one according to the mask.
         """
         return self._step_obj.prescribe_sst(mask_data, gen_data, target_data)
 

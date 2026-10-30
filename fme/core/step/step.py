@@ -390,6 +390,10 @@ class StepABC(abc.ABC):
     ) -> TensorDict:
         """
         Prescribe target_data SST onto gen_data according to mask_data.
+
+        The SST is read from target_data under the ocean config's
+        ``sst_source_name`` (the surface temperature name unless
+        ``sea_surface_temperature_name`` is set).
         """
         pass
 

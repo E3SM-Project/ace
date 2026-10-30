@@ -281,7 +281,10 @@ class CoupledStepperConfig:
             can be written on the atmosphere's surface temperature field. Output
             variable names must be distinct from the ocean's output names.
         sst_name: Name of the liquid sea surface temperature field in the ocean data.
-            Must be present in the ocean's output names.
+            Must be present in the ocean's output names. If the atmosphere's
+            OceanConfig sets sea_surface_temperature_name, it must equal this
+            name and the SST is passed to the atmosphere under it; otherwise the
+            SST is renamed to the atmosphere's surface_temperature_name.
         ocean_fraction_prediction: (Optional) Configuration for ocean-generated
             ocean fraction to replace the ocean fraction variable specified in the
             atmosphere's OceanConfig. If the atmosphere uses the ocean fraction as
@@ -304,6 +307,15 @@ class CoupledStepperConfig:
                 "this should not happen"
             )
         self._atmosphere_ocean_config = atmosphere_ocean_config
+        atmosphere_sst_name = atmosphere_ocean_config.sea_surface_temperature_name
+        if atmosphere_sst_name is not None and atmosphere_sst_name != self.sst_name:
+            # a different name would be read from the atmosphere data instead of
+            # being supplied by the ocean
+            raise ValueError(
+                "The atmosphere OceanConfig.sea_surface_temperature_name "
+                f"({atmosphere_sst_name!r}) must equal sst_name ({self.sst_name!r}) "
+                "so that the atmosphere receives the ocean's SST."
+            )
 
         # set timesteps
         self._ocean_timestep = pd.Timedelta(self.ocean.timedelta).to_pytimedelta()
@@ -454,9 +466,10 @@ class CoupledStepperConfig:
         this config.
         """
         names = set(self._ocean_to_atmosphere_forcing_names)
-        # the ocean SST is renamed to the atmosphere's surface temperature name
-        names.discard(self.sst_name)
-        names.add(self.surface_temperature_name)
+        if not self.passes_sst_by_name:
+            # the ocean SST is renamed to the atmosphere's surface temperature name
+            names.discard(self.sst_name)
+            names.add(self.surface_temperature_name)
         names.add(self.ocean_fraction_name)
         if self.ocean_fraction_prediction is not None:
             names.add(
@@ -516,6 +529,14 @@ class CoupledStepperConfig:
     def surface_temperature_name(self) -> str:
         """Name of the surface temperature field in the atmosphere data."""
         return self.atmosphere_ocean_config.surface_temperature_name
+
+    @property
+    def passes_sst_by_name(self) -> bool:
+        """Whether the atmosphere reads the ocean SST under ``sst_name``
+        (its OceanConfig sets sea_surface_temperature_name) rather than as its
+        surface temperature field.
+        """
+        return self.atmosphere_ocean_config.sea_surface_temperature_name is not None
 
     @property
     def ocean_next_step_forcing_names(self) -> list[str]:
@@ -1083,7 +1104,7 @@ class CoupledStepper:
         atmos_ic_data = atmos_ic_state.as_batch_data().data
         forcing_ic_data = forcing_ic_batch.data
         assert ts_name in atmos_ic_data
-        assert ts_name in forcing_ic_data
+        assert self._config.atmosphere_ocean_config.sst_source_name in forcing_ic_data
         assert self.atmosphere.ocean_fraction_name in forcing_ic_data
         atmos_ic_data = self.atmosphere.prescribe_sst(
             mask_data=forcing_ic_data,
@@ -1182,11 +1203,12 @@ class CoupledStepper:
             k: ocean_ic[k].expand(*sizes)
             for k in self._ocean_to_atmosphere_forcing_names
         }
-        # rename the ocean surface temperature variable using the corresponding
-        # name in the atmosphere
-        forcings_from_ocean[self._config.surface_temperature_name] = (
-            forcings_from_ocean.pop(self._config.sst_name)
-        )
+        if not self._config.passes_sst_by_name:
+            # rename the ocean surface temperature variable using the corresponding
+            # name in the atmosphere
+            forcings_from_ocean[self._config.surface_temperature_name] = (
+                forcings_from_ocean.pop(self._config.sst_name)
+            )
         # get the SST mask (0 if land, 1 if sea surface)
         forcings_from_ocean = self._forcings_from_ocean_with_ocean_fraction(
             forcings_from_ocean, forcing_data

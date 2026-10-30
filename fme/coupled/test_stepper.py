@@ -1315,6 +1315,8 @@ def get_stepper_config(
     atmosphere_input_dropout: VariableMaskingConfig | None = None,
     atmosphere_corrector: AtmosphereCorrectorConfig | None = None,
     ocean_next_step_forcing_names: list[str] | None = None,
+    atmosphere_sea_surface_temperature_name: str | None = None,
+    atmosphere_interpolate_sst: bool = False,
 ):
     # CoupledStepper requires that both component datasets include prognostic
     # surface temperature variables and that the atmosphere data includes an
@@ -1362,6 +1364,10 @@ def get_stepper_config(
                             ocean=OceanConfig(
                                 surface_temperature_name=sfc_temp_name_in_atmosphere_data,
                                 ocean_fraction_name=ocean_fraction_name,
+                                interpolate=atmosphere_interpolate_sst,
+                                sea_surface_temperature_name=(
+                                    atmosphere_sea_surface_temperature_name
+                                ),
                             ),
                             input_dropout=atmosphere_input_dropout,
                             corrector=atmosphere_corrector,
@@ -1413,6 +1419,8 @@ def get_stepper_and_batch(
     ocean_timedelta: str = OCEAN_TIMEDELTA,
     atmosphere_timedelta: str = ATMOS_TIMEDELTA,
     atmosphere_input_dropout: VariableMaskingConfig | None = None,
+    atmosphere_sea_surface_temperature_name: str | None = None,
+    atmosphere_interpolate_sst: bool = False,
 ):
     all_ocean_names = set(ocean_in_names + ocean_out_names)
     all_atmos_names = set(atmosphere_in_names + atmosphere_out_names)
@@ -1448,6 +1456,8 @@ def get_stepper_and_batch(
         ocean_timedelta=ocean_timedelta,
         atmosphere_timedelta=atmosphere_timedelta,
         atmosphere_input_dropout=atmosphere_input_dropout,
+        atmosphere_sea_surface_temperature_name=atmosphere_sea_surface_temperature_name,
+        atmosphere_interpolate_sst=atmosphere_interpolate_sst,
     )
     dataset_info = CoupledDatasetInfoBuilder(
         vcoord=coupled_data.vertical_coord
@@ -1866,6 +1876,26 @@ def test_config_raises_on_ocean_supplied_prescribed_collision():
         )
 
 
+def test_config_with_sst_passed_by_name_leaves_surface_temperature_unsupplied():
+    """With the atmosphere's sea_surface_temperature_name set, the ocean
+    supplies "sst" rather than the atmosphere's surface temperature, so the
+    surface temperature may be a prescribed prognostic."""
+    config = get_stepper_config(
+        ocean_in_names=["o_exog", "exog", "sst", "a_diag", "sfc_temp"],
+        ocean_out_names=["sst"],
+        atmosphere_in_names=["exog", "ocean_frac", "sfc_temp"],
+        atmosphere_out_names=["a_diag", "sfc_temp"],
+        sst_name_in_ocean_data="sst",
+        sfc_temp_name_in_atmosphere_data="sfc_temp",
+        ocean_fraction_name="ocean_frac",
+        atmosphere_prescribed_prognostic_names=["sfc_temp"],
+        atmosphere_sea_surface_temperature_name="sst",
+    )
+    supplied = config._ocean_supplied_atmosphere_names()
+    assert "sst" in supplied
+    assert "sfc_temp" not in supplied
+
+
 def test__get_ocean_forcings_includes_prescribed_prognostic_tensors():
     torch.manual_seed(1)
     ocean_in_names = ["o_exog", "exog", "sst", "a_diag", "sfc_temp", "thetao_18"]
@@ -2046,6 +2076,92 @@ def test_predict_paired():
         paired_data.ocean_data.prediction["o_diag"].select(dim=1, index=1),
         o_diag1,
     )
+
+
+def test_config_rejects_atmosphere_sst_field_other_than_sst_name():
+    with pytest.raises(ValueError, match="must equal sst_name"):
+        get_stepper_config(
+            ocean_in_names=["sst", "a_diag"],
+            ocean_out_names=["sst"],
+            atmosphere_in_names=["sfc_temp", "ocean_frac"],
+            atmosphere_out_names=["sfc_temp", "a_diag"],
+            sfc_temp_name_in_atmosphere_data="sfc_temp",
+            ocean_fraction_name="ocean_frac",
+            atmosphere_sea_surface_temperature_name="held_sst",
+        )
+
+
+def test_predict_paired_passes_sst_by_name():
+    """With the atmosphere's sea_surface_temperature_name set, the ocean SST
+    reaches the atmosphere under its own name, the atmosphere's surface
+    temperature stays its own, and each window's initial condition is blended
+    with the SST exactly once."""
+    torch.manual_seed(0)
+
+    class Ocean(torch.nn.Module):
+        def forward(self, x):
+            # in: [sst, a_diag]; out: [sst * 2]
+            return 2 * x[:, :1]
+
+    coupler, coupled_data, config, _ = get_stepper_and_batch(
+        ocean_in_names=["sst", "a_diag"],
+        ocean_out_names=["sst"],
+        atmosphere_in_names=["sfc_temp", "ocean_frac"],
+        atmosphere_out_names=["sfc_temp", "a_diag"],
+        n_forward_times_ocean=2,
+        n_forward_times_atmosphere=4,
+        n_samples=3,
+        sfc_temp_name_in_atmosphere_data="sfc_temp",
+        ocean_fraction_name="ocean_frac",
+        ocean_builder=ModuleSelector(type="prebuilt", config={"module": Ocean()}),
+        atmosphere_sea_surface_temperature_name="sst",
+        atmosphere_interpolate_sst=True,
+    )
+    # the atmosphere data supplies its surface temperature but not the SST
+    atmosphere_names = config.get_evaluation_window_data_requirements(
+        n_coupled_steps=1
+    ).atmosphere_requirements.names
+    assert "sfc_temp" in atmosphere_names
+    assert "sst" not in atmosphere_names
+    data = coupled_data.data
+    data.atmosphere_data.data["ocean_frac"].uniform_()
+    atmos_forcings = coupler._get_atmosphere_forcings(
+        data.atmosphere_data.select_time_slice(slice(0, 3)).data,
+        data.ocean_data.get_start(["sst"], 1).as_batch_data().data,
+    )
+    assert "sst" in atmos_forcings
+    assert "sfc_temp" not in atmos_forcings
+
+    ic = CoupledPrognosticState(
+        atmosphere_data=data.atmosphere_data.get_start(
+            coupler.atmosphere.prognostic_names, n_ic_timesteps=1
+        ),
+        ocean_data=data.ocean_data.get_start(
+            coupler.ocean.prognostic_names, n_ic_timesteps=1
+        ),
+    )
+    paired_data, _ = coupler.predict_paired(initial_condition=ic, forcing=data)
+    frac = data.atmosphere_data.data["ocean_frac"]
+    window_sst = [
+        data.ocean_data.data["sst"][:, 0],
+        paired_data.ocean_data.prediction["sst"][:, 0],
+    ]
+    torch.testing.assert_close(window_sst[1], 2 * window_sst[0])
+    prediction = paired_data.atmosphere_data.prediction["sfc_temp"]
+    state = data.atmosphere_data.data["sfc_temp"][:, 0]
+    for i_outer in range(2):
+        sst = window_sst[i_outer]
+        # window-start re-prescription of the initial condition
+        state = _blend(frac[:, 2 * i_outer], sst, state)
+        for i_inner in range(2):
+            step = 2 * i_outer + i_inner
+            # the atmosphere module adds one to its surface temperature input
+            state = _blend(frac[:, step + 1], sst, state + 1)
+            torch.testing.assert_close(prediction[:, step], state)
+
+
+def _blend(fraction: torch.Tensor, sst: torch.Tensor, other: torch.Tensor):
+    return fraction * sst + (1 - fraction) * other
 
 
 def test_predict_paired_threads_stepper_state():

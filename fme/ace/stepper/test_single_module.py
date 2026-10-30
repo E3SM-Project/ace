@@ -767,6 +767,46 @@ def test_train_on_batch_with_prescribed_ocean():
         )
 
 
+# Prescribes "a" over the fractional ocean "mask" from the separate field "sst".
+SST_FIELD_OCEAN_CONFIG = OceanConfig(
+    "a", "mask", interpolate=True, sea_surface_temperature_name="sst"
+)
+
+
+def _blend(fraction: torch.Tensor, sst: torch.Tensor, other: torch.Tensor):
+    return fraction * sst + (1 - fraction) * other
+
+
+def test_train_on_batch_with_sst_field():
+    """The target "a" is the loss target and the prescribed SST comes from
+    "sst"."""
+    torch.manual_seed(0)
+    n_steps = 2
+    data: BatchData = get_data(
+        ["a", "b", "mask", "sst"], n_samples=3, n_time=n_steps + 1
+    ).data
+    data.data["mask"].uniform_()
+    raw = {k: v.clone() for k, v in data.data.items()}
+    config = _get_stepper_config(
+        ["a", "b"], ["a", "b"], ocean_config=SST_FIELD_OCEAN_CONFIG
+    )
+    # the SST field is loaded but is not a network input
+    assert "sst" in config.all_names
+    assert "a" in config.all_names
+    stepper = _get_train_stepper(config)
+    stepped = stepper.train_on_batch(data, optimization=NullOptimization())
+    # the target is the unmodified "a", including its initial condition
+    torch.testing.assert_close(stepped.target_data["a"][:, 0], raw["a"])
+    expected = raw["a"][:, 0]
+    for i in range(n_steps):
+        expected = _blend(raw["mask"][:, i + 1], raw["sst"][:, i + 1], expected + 1)
+        # index 0 of gen_data is the prepended initial condition
+        torch.testing.assert_close(stepped.gen_data["a"][:, 0, i + 1], expected)
+        torch.testing.assert_close(
+            stepped.gen_data["b"][:, 0, i + 1], raw["b"][:, 0] + i + 1
+        )
+
+
 def test_reloaded_stepper_gives_same_prediction():
     torch.manual_seed(0)
 

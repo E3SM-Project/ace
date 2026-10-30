@@ -399,7 +399,8 @@ def run_inference_from_config(config: InferenceConfig):
             total_forward_steps=config.n_forward_steps,
             window_requirements=data_requirements,
             initial_condition=initial_condition,
-            surface_temperature_name=stepper.surface_temperature_name,
+            # SST perturbations apply to the field the prescribed SST is read from
+            surface_temperature_name=stepper.sst_source_name,
             ocean_fraction_name=stepper.ocean_fraction_name,
             label_override=config.labels,
         )
