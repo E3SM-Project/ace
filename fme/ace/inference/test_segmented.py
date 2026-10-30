@@ -47,6 +47,7 @@ from fme.core.generics.inference import get_segment_label
 from fme.core.labels import BatchLabels
 from fme.core.logging_utils import LoggingConfig
 from fme.core.normalizer import NetworkAndLossNormalizationConfig, NormalizationConfig
+from fme.core.ocean import OceanConfig
 from fme.core.random_state import RandomState
 from fme.core.step.single_module import SingleModuleStepConfig
 from fme.core.step.step import StepSelector
@@ -69,6 +70,7 @@ def save_stepper(
     std: float,
     data_shape: list[int],
     timestep: datetime.timedelta = TIMESTEP,
+    ocean: OceanConfig | None = None,
 ):
     all_names = list(set(in_names).union(out_names))
     config = StepperConfig(
@@ -87,6 +89,7 @@ def save_stepper(
                             stds={name: std for name in all_names},
                         ),
                     ),
+                    ocean=ocean,
                 ),
             ),
         ),
@@ -107,7 +110,9 @@ def save_stepper(
     torch.save({"stepper": stepper.get_state()}, path)
 
 
-def _segmented_config_factory(tmp_path: pathlib.Path, *, log_to_wandb: bool):
+def _segmented_config_factory(
+    tmp_path: pathlib.Path, *, log_to_wandb: bool, ocean: OceanConfig | None = None
+):
     """Write a PlusOne stepper, forcing data and initial condition into tmp_path,
     returning a ``make_config(experiment_dir, n_forward_steps)`` builder."""
     stepper_path = tmp_path / "stepper"
@@ -121,9 +126,11 @@ def _segmented_config_factory(tmp_path: pathlib.Path, *, log_to_wandb: bool):
         mean=0.0,
         std=1.0,
         data_shape=dim_sizes.shape_nd,
+        ocean=ocean,
     )
+    forcing_names = ["forcing_var"] + ([] if ocean is None else ocean.forcing_names)
     data = FV3GFSData(
-        path=tmp_path, names=["forcing_var"], dim_sizes=dim_sizes, timestep_days=0.25
+        path=tmp_path, names=forcing_names, dim_sizes=dim_sizes, timestep_days=0.25
     )
     ic = xr.Dataset(
         {
@@ -189,11 +196,31 @@ def test_inference_segmented_entrypoint(tmp_path, monkeypatch):
         # a single 6-step run should reproduce the two 3-step segments
         main(make_config(single_dir, 6))
 
-    def _predictions(path):
-        return xr.open_dataset(
-            path / "autoregressive_predictions.nc", decode_timedelta=False
-        ).drop_vars(["init_time", "time"])  # per-segment init_time differs
+    xr.testing.assert_equal(
+        _predictions(run_dir / "segment_20000102T00"),
+        _predictions(single_dir).isel(time=slice(3, None)),
+    )
 
+
+def _predictions(path: pathlib.Path) -> xr.Dataset:
+    return xr.open_dataset(
+        path / "autoregressive_predictions.nc", decode_timedelta=False
+    ).drop_vars(["init_time", "time"])  # per-segment init_time differs
+
+
+def test_segmented_inference_with_sst_field_matches_single_run(tmp_path):
+    """With the SST read from its own field and blended into fractional cells,
+    the initial condition is blended once per rollout: the restart a segment
+    resumes from already carries the blend, so it is not blended again."""
+    ocean = OceanConfig(
+        "prog", "mask", interpolate=True, sea_surface_temperature_name="sst"
+    )
+    make_config = _segmented_config_factory(tmp_path, log_to_wandb=False, ocean=ocean)
+    run_dir = tmp_path / "segmented_run"
+    single_dir = tmp_path / "non_segmented_run"
+    with mock_wandb():
+        main(make_config(run_dir, 3), 2)
+        main(make_config(single_dir, 6))
     xr.testing.assert_equal(
         _predictions(run_dir / "segment_20000102T00"),
         _predictions(single_dir).isel(time=slice(3, None)),

@@ -1099,24 +1099,16 @@ class CoupledStepper:
             which should be output from _get_atmosphere_forcings.
 
         """
-        ts_name = self.atmosphere.surface_temperature_name
-        assert np.all(atmos_ic_state.as_batch_data().time == forcing_ic_batch.time)
-        atmos_ic_data = atmos_ic_state.as_batch_data().data
-        forcing_ic_data = forcing_ic_batch.data
-        assert ts_name in atmos_ic_data
-        assert self._config.atmosphere_ocean_config.sst_source_name in forcing_ic_data
-        assert self.atmosphere.ocean_fraction_name in forcing_ic_data
-        atmos_ic_data = self.atmosphere.prescribe_sst(
-            mask_data=forcing_ic_data,
-            gen_data=atmos_ic_data,
-            target_data=forcing_ic_data,
-        )
+        prescribed = self.atmosphere.prescribe_ic_sst(
+            atmos_ic_state, forcing_ic_batch
+        ).as_batch_data()
+        # the window's initial condition takes the forcing's time and labels
         return PrognosticState(
             BatchData(
-                data=atmos_ic_data,
+                data=prescribed.data,
                 time=forcing_ic_batch.time,
                 labels=forcing_ic_batch.labels,
-                stepper_state=atmos_ic_state.as_batch_data().stepper_state,
+                stepper_state=prescribed.stepper_state,
             )
         )
 

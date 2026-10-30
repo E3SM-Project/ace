@@ -778,8 +778,8 @@ def _blend(fraction: torch.Tensor, sst: torch.Tensor, other: torch.Tensor):
 
 
 def test_train_on_batch_with_sst_field():
-    """The target "a" is the loss target and the prescribed SST comes from
-    "sst"."""
+    """The target "a" is the loss target, the prescribed SST comes from "sst",
+    and the initial condition "a" is blended with "sst" at the sample start."""
     torch.manual_seed(0)
     n_steps = 2
     data: BatchData = get_data(
@@ -797,7 +797,8 @@ def test_train_on_batch_with_sst_field():
     stepped = stepper.train_on_batch(data, optimization=NullOptimization())
     # the target is the unmodified "a", including its initial condition
     torch.testing.assert_close(stepped.target_data["a"][:, 0], raw["a"])
-    expected = raw["a"][:, 0]
+    blended_ic = _blend(raw["mask"][:, 0], raw["sst"][:, 0], raw["a"][:, 0])
+    expected = blended_ic
     for i in range(n_steps):
         expected = _blend(raw["mask"][:, i + 1], raw["sst"][:, i + 1], expected + 1)
         # index 0 of gen_data is the prepended initial condition
@@ -805,6 +806,47 @@ def test_train_on_batch_with_sst_field():
         torch.testing.assert_close(
             stepped.gen_data["b"][:, 0, i + 1], raw["b"][:, 0] + i + 1
         )
+
+
+def test_predict_with_sst_field_blends_initial_condition_once():
+    """predict blends the initial condition only at the start of a rollout, so
+    a rollout split across two predict calls equals one call."""
+    stepper = _get_stepper(["a"], ["a"], ocean_config=SST_FIELD_OCEAN_CONFIG)
+    n_steps = 4
+    input_data, forcing_data = get_data_for_predict(
+        n_steps, forcing_names=["mask", "sst"]
+    )
+    output, end_state = stepper.predict(input_data, forcing_data)
+    mask = forcing_data.data["mask"]
+    sst = forcing_data.data["sst"]
+    expected = _blend(mask[:, 0], sst[:, 0], input_data.as_batch_data().data["a"][:, 0])
+    for n in range(n_steps):
+        expected = _blend(mask[:, n + 1], sst[:, n + 1], expected + 1)
+        torch.testing.assert_close(output.data["a"][:, n], expected)
+    end_stepper_state = end_state.as_batch_data().stepper_state
+    assert end_stepper_state is not None and end_stepper_state.sst_prescribed
+
+    first, middle_state = stepper.predict(
+        input_data, forcing_data.select_time_slice(slice(0, 3))
+    )
+    second, _ = stepper.predict(
+        middle_state, forcing_data.select_time_slice(slice(2, 5))
+    )
+    torch.testing.assert_close(
+        torch.cat([first.data["a"], second.data["a"]], dim=1), output.data["a"]
+    )
+
+
+def test_initial_condition_unchanged_without_sst_field():
+    """Without sea_surface_temperature_name, no initial condition is blended
+    and the end state is not marked as carrying the prescribed SST."""
+    stepper = _get_stepper(
+        ["a"], ["a"], ocean_config=OceanConfig("a", "mask", interpolate=True)
+    )
+    input_data, forcing_data = get_data_for_predict(3, forcing_names=["a", "mask"])
+    assert stepper.prescribe_rollout_ic_sst(input_data, forcing_data) is input_data
+    _, end_state = stepper.predict(input_data, forcing_data)
+    assert end_state.as_batch_data().stepper_state is None
 
 
 def test_reloaded_stepper_gives_same_prediction():

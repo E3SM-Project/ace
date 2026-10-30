@@ -7,7 +7,9 @@ seedable random source). The terminal state is attached to the returned
 during inference.
 
 The Stepper does not inspect the contents of sub-states; they are opaque
-payloads owned by their respective components.
+payloads owned by their respective components. The one field the Stepper owns,
+``sst_prescribed``, marks a state whose surface temperature already carries the
+prescribed sea surface temperature.
 """
 
 from __future__ import annotations
@@ -34,10 +36,16 @@ class StepperState:
         random_state: Seedable random source driving stochastic modules (e.g.
             ``NoiseConditionedSFNO``). ``None`` when the rollout is not seeded,
             in which case stochastic modules fall back to the global torch RNG.
+        sst_prescribed: Whether the prognostic state's surface temperature
+            already carries the sea surface temperature prescribed from
+            ``OceanConfig.sea_surface_temperature_name`` (set on the end state
+            of ``Stepper.predict``), so a rollout continuing from it, in memory
+            or from a restart file, does not blend the SST in again.
     """
 
     corrector_state: CorrectorState | None = None
     random_state: RandomState | None = None
+    sst_prescribed: bool = False
 
     def to_device(self) -> StepperState:
         return StepperState(
@@ -49,6 +57,7 @@ class StepperState:
             random_state=(
                 None if self.random_state is None else self.random_state.to_device()
             ),
+            sst_prescribed=self.sst_prescribed,
         )
 
     def to_cpu(self) -> StepperState:
@@ -59,6 +68,7 @@ class StepperState:
             random_state=(
                 None if self.random_state is None else self.random_state.to_cpu()
             ),
+            sst_prescribed=self.sst_prescribed,
         )
 
     def pin_memory(self) -> StepperState:
@@ -77,6 +87,7 @@ class StepperState:
                 else self.corrector_state.select_sample_slice(sample_slice)
             ),
             random_state=self.random_state,
+            sst_prescribed=self.sst_prescribed,
         )
 
     def broadcast_ensemble(self, n_ensemble: int) -> StepperState:
@@ -91,6 +102,7 @@ class StepperState:
                 if self.random_state is None
                 else self.random_state.broadcast_ensemble(n_ensemble)
             ),
+            sst_prescribed=self.sst_prescribed,
         )
 
     def sample_dim_size(self) -> int | None:
@@ -112,6 +124,8 @@ class StepperState:
         fields (an empty ``CorrectorState``), so ``from_state_dict`` restores a
         ``None`` sub-state as ``None`` and a present-but-empty one as empty. The
         stepper only knows the sub-state names; each sub-state owns its fields.
+        ``sst_prescribed`` is written only when set, so a state without it
+        serializes as before.
         """
         result: dict[str, torch.Tensor] = {}
         for name in ("corrector_state", "random_state"):
@@ -121,6 +135,8 @@ class StepperState:
             result[f"{name}.present"] = torch.tensor(True)
             for key, value in sub_state.to_state_dict().items():
                 result[f"{name}.{key}"] = value
+        if self.sst_prescribed:
+            result["sst_prescribed"] = torch.tensor(True)
         return result
 
     @classmethod
@@ -138,7 +154,11 @@ class StepperState:
             random_state = RandomState.from_state_dict(
                 _sub_state_dict(state, "random_state")
             )
-        return cls(corrector_state=corrector_state, random_state=random_state)
+        return cls(
+            corrector_state=corrector_state,
+            random_state=random_state,
+            sst_prescribed=bool(state.get("sst_prescribed", False)),
+        )
 
     @staticmethod
     def per_sample_state_keys() -> set[str]:

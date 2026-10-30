@@ -102,3 +102,16 @@ class TestGatheredStepperState:
         assert gathered.n_ranks == 2
         assert gathered.get_for_rank(0).random_state is None
         assert gathered.get_for_rank(1).random_state is None
+
+
+def test_sst_prescribed_round_trips_and_is_kept_by_transforms():
+    """sst_prescribed survives serialization and the sample/ensemble/device
+    transforms, and an unset flag adds nothing to the state dict."""
+    assert "sst_prescribed" not in StepperState().to_state_dict()
+    state = StepperState(sst_prescribed=True)
+    assert StepperState.from_state_dict(state.to_state_dict()).sst_prescribed
+    assert not StepperState.from_state_dict({}).sst_prescribed
+    assert state.to_cpu().sst_prescribed
+    assert state.to_device().sst_prescribed
+    assert state.select_sample_slice(slice(0, 1)).sst_prescribed
+    assert state.broadcast_ensemble(2).sst_prescribed

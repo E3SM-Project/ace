@@ -962,6 +962,82 @@ class Stepper:
         """
         return self._step_obj.prescribe_sst(mask_data, gen_data, target_data)
 
+    def prescribe_ic_sst(
+        self,
+        initial_condition: PrognosticState,
+        forcing: BatchData,
+    ) -> PrognosticState:
+        """Prescribe the sea surface temperature on the initial condition's
+        surface temperature, with the same prescriber as every step.
+
+        The coupler calls this at each coupled window start; a standalone
+        rollout goes through ``prescribe_rollout_ic_sst``.
+
+        Args:
+            initial_condition: The initial condition to update.
+            forcing: Forcing data whose first ``n_ic_timesteps`` times are
+                those of the initial condition, containing the SST and the
+                ocean fraction.
+        """
+        ic = initial_condition.as_batch_data()
+        forcing_ic = forcing.select_time_slice(slice(None, self.n_ic_timesteps))
+        if not (ic.time.values == forcing_ic.time.values).all():
+            raise ValueError(
+                "Initial condition and forcing times differ, so the initial "
+                "condition SST cannot be prescribed: "
+                f"{ic.time.values} and {forcing_ic.time.values}."
+            )
+        data = self.prescribe_sst(
+            mask_data=forcing_ic.data,
+            gen_data=ic.data,
+            target_data=forcing_ic.data,
+        )
+        return PrognosticState(dataclasses.replace(ic, data=data))
+
+    def prescribe_rollout_ic_sst(
+        self,
+        initial_condition: PrognosticState,
+        forcing: BatchData,
+    ) -> PrognosticState:
+        """Prescribe the sea surface temperature on the initial condition at
+        the start of a standalone rollout, so the first input sees the same SST
+        blend as every later one, as at each coupled window start.
+
+        Applies only when the ocean config reads the SST from its own field
+        (``sea_surface_temperature_name``), and not to a state that already
+        carries the prescribed SST (``StepperState.sst_prescribed``: the end of
+        a previous ``predict`` call, in memory or from a restart file), whose
+        fractional ocean cells would otherwise be blended twice. Otherwise the
+        initial condition is returned unchanged.
+
+        Args:
+            initial_condition: The initial condition to update.
+            forcing: Forcing data whose first ``n_ic_timesteps`` times are
+                those of the initial condition, containing the SST and the
+                ocean fraction.
+        """
+        ocean = self._config.get_ocean()
+        if ocean is None or ocean.sea_surface_temperature_name is None:
+            return initial_condition
+        stepper_state = initial_condition.as_batch_data().stepper_state
+        if stepper_state is not None and stepper_state.sst_prescribed:
+            return initial_condition
+        return self.prescribe_ic_sst(initial_condition, forcing)
+
+    def _mark_sst_prescribed(self, state: PrognosticState) -> PrognosticState:
+        """Mark a predicted end state as carrying the prescribed SST, when the
+        SST is read from its own field, so ``prescribe_rollout_ic_sst`` leaves
+        it unchanged.
+        """
+        ocean = self._config.get_ocean()
+        if ocean is None or ocean.sea_surface_temperature_name is None:
+            return state
+        data = state.as_batch_data()
+        stepper_state = dataclasses.replace(
+            data.stepper_state or StepperState(), sst_prescribed=True
+        )
+        return PrognosticState(dataclasses.replace(data, stepper_state=stepper_state))
+
     @property
     def training_dataset_info(self) -> DatasetInfo:
         return self._dataset_info
@@ -1270,6 +1346,9 @@ class Stepper:
                     f"Initial condition must have {self.n_ic_timesteps} timesteps, got "
                     f"{ic_batch_data.n_timesteps}."
                 )
+            initial_condition = self.prescribe_rollout_ic_sst(
+                initial_condition, forcing_data
+            )
             n_forward_steps = forcing_data.n_timesteps - self.n_ic_timesteps
             output_list = list(
                 self.get_prediction_generator(
@@ -1296,7 +1375,9 @@ class Stepper:
                     )
                     .remove_initial_condition(self.n_ic_timesteps)
                 )
-        prognostic_state = data.get_end(self.prognostic_names, self.n_ic_timesteps)
+        prognostic_state = self._mark_sst_prescribed(
+            data.get_end(self.prognostic_names, self.n_ic_timesteps)
+        )
         # Attach the stacked per-step diagnostics only at this final
         # reconstruction, after the derived-variables prepend/remove dance:
         # here the data and the series are both n_forward_steps long and
@@ -1774,7 +1855,9 @@ class TrainStepper(
         n_forward_steps: int,
         n_loss_steps: int,
     ) -> tuple[list[EnsembleTensorDict], dict[str, ChannelLossInfo] | None]:
-        input_data = data.get_start(self._prognostic_names, self.n_ic_timesteps)
+        input_data = self._stepper.prescribe_rollout_ic_sst(
+            data.get_start(self._prognostic_names, self.n_ic_timesteps), data
+        )
         n_ensemble = self._config.n_ensemble
         input_batch_data = input_data.as_batch_data()
         if input_batch_data.labels != data.labels:

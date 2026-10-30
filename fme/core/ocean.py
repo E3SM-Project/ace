@@ -109,12 +109,17 @@ class OceanConfig:
             the prescribed sea surface temperature is read, e.g. an ocean model's
             held SST. If None (the default), it is read from the target
             surface_temperature_name field. When set, surface_temperature_name
-            remains an input, an output and a loss target. The field is required
-            from the data but is not a network input unless it is also listed in
-            in_names. It must be finite everywhere, so fill it off the ocean mask
-            as the coupler fills the fields it supplies: with interpolate, a NaN
-            there (e.g. a raw ocean SST over land) would reach the surface
-            temperature through 0 * NaN.
+            remains an input, an output and a loss target, and the initial
+            condition's surface temperature is blended with this field once at
+            the start of every standalone rollout, as the coupler does at each
+            coupled window start (with interpolate, the coupler blends a state
+            already blended with the previous window's SST, so the two differ
+            at fractional cells of a window's first input). The field is
+            required from the data but is not a network input unless it is
+            also listed in in_names. It must be finite everywhere, so fill it
+            off the ocean mask as the coupler fills the fields it supplies:
+            with interpolate, a NaN there (e.g. a raw ocean SST over land)
+            would reach the surface temperature through 0 * NaN.
     """
 
     surface_temperature_name: str
