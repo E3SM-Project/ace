@@ -339,3 +339,21 @@ def test_infer_available_variables_closes_the_file(tmp_path, monkeypatch):
     assert merged._infer_available_variables(config) == {"foo"}
     assert len(opened) == 1
     assert len(os.listdir("/proc/self/fd")) == n_fds
+
+
+@pytest.mark.parametrize("unsupported_first", [True, False])
+def test_get_per_dataset_names_rejects_unsupported_member(tmp_path, unsupported_first):
+    xr.Dataset({"foo": (("lat", "lon"), np.zeros((2, 3)))}).to_netcdf(
+        tmp_path / "data.nc"
+    )
+    supported = XarrayDataConfig(data_path=str(tmp_path))
+    unsupported = merged.MergeNoConcatDatasetConfig(merge=[supported])
+    members = (
+        [unsupported, supported] if unsupported_first else [supported, unsupported]
+    )
+    # A member type the dispatch does not know must raise, not hit an unbound
+    # local (first member) or reuse the previous member's variables (later).
+    # The ignore is the point of the test: the member is outside the type.
+    config = merged.MergeDatasetConfig(merge=members)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="MergeNoConcatDatasetConfig"):
+        merged.get_per_dataset_names(config, ["foo"])

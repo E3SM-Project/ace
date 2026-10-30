@@ -469,6 +469,11 @@ def get_per_dataset_names(
             current_source_variables = _infer_available_variables(config)
         elif isinstance(config, ConcatDatasetConfig):
             current_source_variables = _infer_available_variables(config.concat[0])
+        else:
+            raise TypeError(
+                f"Cannot merge a {type(config).__name__}: merge members must be "
+                "XarrayDataConfig or ConcatDatasetConfig."
+            )
         current_source_names = [
             name for name in merged_required_names if name in current_source_variables
         ]
