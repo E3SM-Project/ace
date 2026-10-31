@@ -18,6 +18,7 @@ from fme.core.dataset.testing import (
 )
 from fme.core.dataset.time import TimeSlice
 from fme.core.dataset.time_augment import (
+    ConcatTimeAugmentDatasetConfig,
     HeldSurfaceFractionsConfig,
     TimeAugmentDataset,
     TimeAugmentDatasetConfig,
@@ -379,7 +380,7 @@ def test_a_concatenated_base_is_rejected(tmp_path):
             {**config, "base": concat},
             config=dacite.Config(strict=True),
         )
-    with pytest.raises(ValueError, match="may not be concatenated"):
+    with pytest.raises(ValueError, match="ConcatTimeAugmentDatasetConfig"):
         dacite.from_dict(
             TimeAugmentDatasetConfig,
             {**config, "base": {"merge": [concat]}},
@@ -595,3 +596,222 @@ def test_surface_fractions_config_validation(kwargs, match):
 def test_held_surface_fractions_config_validation(kwargs, match):
     with pytest.raises(ValueError, match=match):
         _surface_fractions(**kwargs)
+
+
+def _with_base_subsets(
+    config: TimeAugmentDatasetConfig, subsets: list[TimeSlice]
+) -> list[TimeAugmentDatasetConfig]:
+    """Copies of ``config``, one per period of its base, with the same source."""
+    assert isinstance(config.base, XarrayDataConfig)
+    return [
+        dataclasses.replace(
+            config, base=dataclasses.replace(config.base, subset=subset)
+        )
+        for subset in subsets
+    ]
+
+
+def _assert_concatenates(dataset, members, timestep_hours: int):
+    """The samples of ``dataset`` are those of ``members``, in order, and none
+    spans two members."""
+    assert len(dataset) == sum(len(member) for member in members)
+    starts = [t for member in members for t in member.sample_start_times]
+    assert list(dataset.sample_start_times) == starts
+    expected_items = [member[i] for member in members for i in range(len(member))]
+    for idx, expected in enumerate(expected_items):
+        tensors, time, labels, _, missing = dataset[idx]
+        expected_tensors, expected_time, expected_labels, _, expected_missing = expected
+        assert set(tensors) == set(expected_tensors)
+        for name, tensor in tensors.items():
+            torch.testing.assert_close(
+                tensor, expected_tensors[name], rtol=0, atol=0, equal_nan=True
+            )
+        np.testing.assert_array_equal(time.values, expected_time.values)
+        assert np.all(np.diff(end_stamped_hours(time)) == timestep_hours)
+        assert labels == expected_labels
+        assert missing == expected_missing
+
+
+def test_concat_two_periods_hold_with_surface_fractions(tmp_path):
+    """ACE trained on two periods of one simulation, holding the ocean of the
+    unsubset source in each."""
+    data = write_surface_exchange_netcdfs(tmp_path, n_windows=8)
+    config = dataclasses.replace(
+        _surface_hold_config(data),
+        base=dataclasses.replace(data.atmosphere.config, labels=["historical"]),
+    )
+    members = _with_base_subsets(
+        config,
+        [
+            TimeSlice("2000-01-06", "2000-01-15"),
+            TimeSlice("2000-01-26", "2000-02-09"),
+        ],
+    )
+    n_timesteps = IntSchedule.from_constant(_N_PER_WINDOW + 1)
+    dataset, properties = ConcatTimeAugmentDatasetConfig(concat=members).build(
+        _SURFACE_NAMES, n_timesteps
+    )
+    assert set(properties.variable_metadata) == set(_SURFACE_NAMES)
+    assert properties.all_labels == {"historical"}
+    alone = [member.build(_SURFACE_NAMES, n_timesteps)[0] for member in members]
+    assert all(len(member) > 0 for member in alone)
+    _assert_concatenates(dataset, alone, _SIX_HOURS)
+    on = torch.as_tensor(data.mask) == 1
+    for idx in (0, len(dataset) - 1):
+        tensors, time, _, _, _ = dataset[idx]
+        for j, t in enumerate(end_stamped_hours(time)):
+            sst = torch.as_tensor(data.ocean.held("sst", t))
+            torch.testing.assert_close(tensors["sst"][j][on], sst[on])
+
+
+def test_concat_two_periods_window_mean(tmp_path):
+    """The ocean trained on two periods, forced by the window means of the
+    unsubset atmosphere."""
+    ocean, atmosphere = _ocean_and_atmosphere(tmp_path)
+    config = TimeAugmentDatasetConfig(
+        base=ocean.config, source=atmosphere.config, names=["FLDS"], mode="window_mean"
+    )
+    members = _with_base_subsets(
+        config,
+        [
+            TimeSlice("2000-01-06", "2000-01-16"),
+            TimeSlice("2000-01-26", "2000-02-10"),
+        ],
+    )
+    n_timesteps = IntSchedule.from_constant(2)
+    dataset, _ = ConcatTimeAugmentDatasetConfig(concat=members).build(
+        ["sst", "FLDS"], n_timesteps
+    )
+    alone = [member.build(["sst", "FLDS"], n_timesteps)[0] for member in members]
+    # subsets select sample start times: 01-06..16 and 01-26..02-05
+    assert [len(member) for member in alone] == [3, 3]
+    _assert_concatenates(dataset, alone, _FIVE_DAYS)
+    for idx in range(len(dataset)):
+        tensors, time, _, _, _ = dataset[idx]
+        for j, t in enumerate(end_stamped_hours(time)):
+            torch.testing.assert_close(
+                tensors["FLDS"][j],
+                torch.as_tensor(_window_mean_expected(atmosphere, "FLDS", t)),
+            )
+
+
+def _write_member(directory, offset: float) -> tuple[EndStampedData, EndStampedData]:
+    """5-day ocean and 6-hourly atmosphere files of one ensemble member, with
+    every field offset so that no two members share values."""
+    directory.mkdir()
+    rng = np.random.default_rng(int(offset))
+    n_atmosphere = 4 * _N_PER_WINDOW
+
+    def field(n_records: int) -> np.ndarray:
+        return offset + rng.normal(size=(n_records, _N_LAT, _N_LON))
+
+    ocean = write_end_stamped_netcdfs(
+        directory / "ocean", ["sst"], _FIVE_DAYS, n_records=4, values={"sst": field(4)}
+    )
+    atmosphere = write_end_stamped_netcdfs(
+        directory / "atmosphere",
+        ["TS", "FLDS"],
+        _SIX_HOURS,
+        n_records=n_atmosphere,
+        values={"TS": field(n_atmosphere), "FLDS": field(n_atmosphere)},
+    )
+    return ocean, atmosphere
+
+
+@pytest.mark.parametrize("mode", ["hold", "window_mean"])
+def test_concat_ensemble_members_read_their_own_sources(tmp_path, mode):
+    members = {
+        "historical_0101": _write_member(tmp_path / "0101", offset=0.0),
+        "historical_0301": _write_member(tmp_path / "0301", offset=100.0),
+    }
+    configs = []
+    for label, (ocean, atmosphere) in members.items():
+        if mode == "hold":
+            base = dataclasses.replace(
+                atmosphere.config, subset=TimeSlice("2000-01-06"), labels=[label]
+            )
+            configs.append(
+                TimeAugmentDatasetConfig(
+                    base=base, source=ocean.config, names=["sst"], mode="hold"
+                )
+            )
+        else:
+            base = dataclasses.replace(ocean.config, labels=[label])
+            configs.append(
+                TimeAugmentDatasetConfig(
+                    base=base,
+                    source=atmosphere.config,
+                    names=["FLDS"],
+                    mode="window_mean",
+                )
+            )
+    config = ConcatTimeAugmentDatasetConfig(concat=configs)
+    assert config.available_labels == set(members)
+    names = ["TS", "sst"] if mode == "hold" else ["sst", "FLDS"]
+    dataset, properties = config.build(names, IntSchedule.from_constant(2))
+    assert properties.all_labels == set(members)
+    seen = set()
+    for idx in range(len(dataset)):
+        tensors, time, labels, _, _ = dataset[idx]
+        assert labels is not None
+        (label,) = labels
+        seen.add(label)
+        ocean, atmosphere = members[label]
+        for j, t in enumerate(end_stamped_hours(time)):
+            if mode == "hold":
+                expected = ocean.held("sst", t)
+                added = tensors["sst"][j]
+            else:
+                expected = atmosphere.window_mean("FLDS", t, _FIVE_DAYS)
+                added = tensors["FLDS"][j]
+            torch.testing.assert_close(added, torch.as_tensor(expected))
+    assert seen == set(members)
+
+
+def _concat_member(**kwargs) -> TimeAugmentDatasetConfig:
+    return TimeAugmentDatasetConfig(
+        **{
+            "base": XarrayDataConfig(data_path="b"),
+            "source": XarrayDataConfig(data_path="s"),
+            "names": SURFACE_EXCHANGE_OCEAN_NAMES,
+            "mode": "hold",
+            **kwargs,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "concat, match",
+    [
+        ([], "may not be empty"),
+        (
+            [_concat_member(), _concat_member(names=["sst"])],
+            "same names",
+        ),
+        (
+            [_concat_member(), _concat_member(mode="window_mean")],
+            "same mode",
+        ),
+        (
+            [_concat_member(), _concat_member(surface_fractions=_surface_fractions())],
+            "same surface_fractions",
+        ),
+    ],
+)
+def test_concat_config_validation(concat, match):
+    with pytest.raises(ValueError, match=match):
+        ConcatTimeAugmentDatasetConfig(concat=concat)
+
+
+def test_concat_config_allows_members_that_differ_otherwise():
+    reordered = list(reversed(SURFACE_EXCHANGE_OCEAN_NAMES))
+    ConcatTimeAugmentDatasetConfig(
+        concat=[
+            _concat_member(),
+            _concat_member(
+                base=XarrayDataConfig(data_path="b2"),
+                source=XarrayDataConfig(data_path="s2"),
+                names=reordered,
+            ),
+        ]
+    )

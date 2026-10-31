@@ -114,6 +114,7 @@ from fme.core.dataset.concat import ConcatDatasetConfig
 from fme.core.dataset.merged import MergeDatasetConfig, MergeNoConcatDatasetConfig
 from fme.core.dataset.time import RepeatedInterval, TimeSlice
 from fme.core.dataset.time_augment import (
+    ConcatTimeAugmentDatasetConfig,
     HeldSurfaceFractionsConfig,
     TimeAugmentDatasetConfig,
 )

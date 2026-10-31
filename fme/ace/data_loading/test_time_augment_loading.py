@@ -1,4 +1,5 @@
-"""The loaders accept a TimeAugmentDatasetConfig and deliver its fields."""
+"""The loaders accept a TimeAugmentDatasetConfig, or a concatenation of them,
+and deliver its fields."""
 
 import cftime
 import dacite
@@ -17,12 +18,19 @@ from fme.ace.data_loading.inference import (
     InferenceDataLoaderConfig,
 )
 from fme.ace.requirements import DataRequirements, PrognosticStateDataRequirements
+from fme.core.dataset.concat import ConcatDatasetConfig
+from fme.core.dataset.merged import MergeDatasetConfig
 from fme.core.dataset.testing import (
     END_STAMPED_CALENDAR,
     EndStampedData,
     end_stamped_hours,
     write_end_stamped_netcdfs,
 )
+from fme.core.dataset.time_augment import (
+    ConcatTimeAugmentDatasetConfig,
+    TimeAugmentDatasetConfig,
+)
+from fme.core.dataset.xarray import XarrayDataConfig
 
 _SIX_HOURS = 6
 _FIVE_DAYS = 120
@@ -187,3 +195,114 @@ def test_forcing_loader_holds_the_ocean(tmp_path):
     batch = next(iter(data.loader))
     assert end_stamped_hours(batch.time.isel(sample=0))[0] == ocean.hours[0]
     _assert_held(batch, ocean)
+
+
+_PERIODS = [
+    {"start_time": "2000-01-06", "stop_time": "2000-01-12"},
+    {"start_time": "2000-01-21", "stop_time": "2000-01-29"},
+]
+
+
+@pytest.mark.parametrize("num_data_workers", [0, 2])
+def test_training_loader_concatenates_held_periods(tmp_path, num_data_workers):
+    """Two periods of one simulation, each holding the ocean of the whole
+    run, train as one dataset whose samples stay within a period."""
+    ocean, atmosphere = _write_ocean_and_atmosphere(tmp_path)
+    config = dacite.from_dict(
+        DataLoaderConfig,
+        {
+            "dataset": {
+                "concat": [
+                    _hold_dataset(ocean, atmosphere, subset=period)
+                    for period in _PERIODS
+                ]
+            },
+            "batch_size": 2,
+            "num_data_workers": num_data_workers,
+        },
+        config=dacite.Config(strict=True),
+    )
+    assert isinstance(config.dataset, ConcatTimeAugmentDatasetConfig)
+    n_timesteps = 3
+    data = get_gridded_data(
+        config, train=False, requirements=DataRequirements(["TS", "sst"], n_timesteps)
+    )
+    # subsets select the sample start times, the 6-hourly times of 01-06..12
+    # and of 01-21..29
+    first_starts = 24 * 5 + _SIX_HOURS * np.arange(7 * 4)
+    second_starts = 24 * 20 + _SIX_HOURS * np.arange(9 * 4)
+    starts = []
+    for batch in data.loader:
+        _assert_held(batch, ocean)
+        for i_sample in range(batch.time.sizes["sample"]):
+            hours = end_stamped_hours(batch.time.isel(sample=i_sample))
+            assert np.all(np.diff(hours) == _SIX_HOURS)
+            starts.append(hours[0])
+    np.testing.assert_array_equal(starts, np.concatenate([first_starts, second_starts]))
+
+
+def _time_augment_dict(subset=None) -> dict:
+    base: dict = {"data_path": "atmosphere"}
+    if subset is not None:
+        base["subset"] = subset
+    return {
+        "base": base,
+        "source": {"data_path": "ocean"},
+        "names": ["sst"],
+        "mode": "hold",
+    }
+
+
+@pytest.mark.parametrize(
+    "dataset, expected_type",
+    [
+        ({"data_path": "x"}, XarrayDataConfig),
+        ({"concat": [{"data_path": "x"}, {"data_path": "y"}]}, ConcatDatasetConfig),
+        ({"merge": [{"data_path": "x"}, {"data_path": "y"}]}, MergeDatasetConfig),
+        (_time_augment_dict(), TimeAugmentDatasetConfig),
+        (
+            {"concat": [_time_augment_dict(period) for period in _PERIODS]},
+            ConcatTimeAugmentDatasetConfig,
+        ),
+    ],
+)
+def test_training_loader_parses_each_dataset_kind(dataset, expected_type):
+    config = dacite.from_dict(
+        DataLoaderConfig,
+        {"dataset": dataset, "batch_size": 1},
+        config=dacite.Config(strict=True),
+    )
+    assert type(config.dataset) is expected_type
+
+
+def test_training_loader_rejects_mixed_concat_members():
+    with pytest.raises(dacite.UnionMatchError):
+        dacite.from_dict(
+            DataLoaderConfig,
+            {
+                "dataset": {"concat": [{"data_path": "x"}, _time_augment_dict()]},
+                "batch_size": 1,
+            },
+            config=dacite.Config(strict=True),
+        )
+
+
+@pytest.mark.parametrize(
+    "loader_type, extra",
+    [
+        (
+            InferenceDataLoaderConfig,
+            {"start_indices": {"times": ["2000-01-06T00:00:00"]}},
+        ),
+        (ForcingDataLoaderConfig, {}),
+    ],
+)
+def test_inference_loaders_reject_concatenated_time_augmented_datasets(
+    loader_type, extra
+):
+    with pytest.raises(dacite.UnionMatchError):
+        dacite.from_dict(
+            loader_type,
+            {"dataset": {"concat": [_time_augment_dict()]}, **extra},
+            config=dacite.Config(strict=True),
+        )

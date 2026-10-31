@@ -36,7 +36,7 @@ import torch
 import xarray as xr
 
 from fme.core.dataset.cdf5 import get_xarray_engine
-from fme.core.dataset.concat import ConcatDatasetConfig
+from fme.core.dataset.concat import ConcatDatasetConfig, XarrayConcat
 from fme.core.dataset.config import DatasetConfigABC
 from fme.core.dataset.data_typing import VariableMetadata
 from fme.core.dataset.dataset import DatasetABC, DatasetItem
@@ -49,6 +49,7 @@ from fme.core.dataset.merged import (
 )
 from fme.core.dataset.properties import DatasetProperties
 from fme.core.dataset.schedule import IntSchedule
+from fme.core.dataset.utils import accumulate_labels
 from fme.core.dataset.xarray import XarrayDataConfig, XarrayDataset, get_raw_paths
 from fme.core.surface_fractions import (
     HasMaskTensors,
@@ -604,7 +605,9 @@ class TimeAugmentDatasetConfig(DatasetConfigABC):
 
     The base may not be concatenated, not even as a member of a merge: there
     is one source per configuration, so the members of a concatenated ensemble
-    would all read their added fields from that one source.
+    would all read their added fields from that one source. Concatenate
+    time-augmented datasets, each with its own source, with
+    ``ConcatTimeAugmentDatasetConfig`` instead.
 
     Parameters:
         base: Dataset defining the samples. It may not be concatenated.
@@ -645,7 +648,9 @@ class TimeAugmentDatasetConfig(DatasetConfigABC):
                 "TimeAugmentDatasetConfig.base may not be concatenated: the "
                 "added fields of every member would be read from the one "
                 "source, which pairs each member with another member's fields "
-                "if the members are an ensemble."
+                "if the members are an ensemble. To concatenate, give each "
+                "member its own TimeAugmentDatasetConfig and list them under "
+                "the 'concat' key of a ConcatTimeAugmentDatasetConfig."
             )
         for member in _xarray_members(self.source):
             if member.subset != Slice(None, None, None):
@@ -805,3 +810,74 @@ class TimeAugmentDatasetConfig(DatasetConfigABC):
             allow_missing_variables=allow_missing_variables,
         )
         return self._augment(base, split, coverage_n_times=None)
+
+
+@dataclasses.dataclass
+class ConcatTimeAugmentDatasetConfig(DatasetConfigABC):
+    """
+    Configuration for concatenating time-augmented datasets across time.
+
+    Each member is a ``TimeAugmentDatasetConfig`` with its own base and source,
+    and is built as it would be alone, so a sample never spans two members and
+    each member's added fields come from its own source. Use it for several
+    periods of one simulation (each base subset to its period, all with the
+    same unsubset source) or for several ensemble members (each with its own
+    source).
+
+    The members must add the same names in the same mode with the same
+    surface fractions, so that a field means the same in every sample.
+    Concatenated datasets may not be used for inference.
+
+    Parameters:
+        concat: The time-augmented datasets to concatenate.
+        strict: Whether to enforce that the datasets to be concatenated
+            have the same dimensions and spatial coordinates.
+    """
+
+    concat: list[TimeAugmentDatasetConfig]
+    strict: bool = True
+
+    def __post_init__(self):
+        if len(self.concat) == 0:
+            raise ValueError("ConcatTimeAugmentDatasetConfig.concat may not be empty.")
+        first = self.concat[0]
+        for i, member in enumerate(self.concat[1:], start=1):
+            for field, value, first_value in (
+                ("names", set(member.names), set(first.names)),
+                ("mode", member.mode, first.mode),
+                (
+                    "surface_fractions",
+                    member.surface_fractions,
+                    first.surface_fractions,
+                ),
+            ):
+                if value != first_value:
+                    raise ValueError(
+                        "ConcatTimeAugmentDatasetConfig members must have the "
+                        f"same {field}, so that a field means the same in every "
+                        f"sample; member {i} has {value!r} and member 0 has "
+                        f"{first_value!r}."
+                    )
+
+    @property
+    def zarr_engine_used(self) -> bool:
+        return any(member.zarr_engine_used for member in self.concat)
+
+    @property
+    def available_labels(self) -> set[str] | None:
+        return accumulate_labels([member.available_labels for member in self.concat])
+
+    def build(
+        self,
+        names: Sequence[str],
+        n_timesteps: IntSchedule,
+        allow_missing_variables: bool = False,
+    ) -> tuple[DatasetABC, DatasetProperties]:
+        datasets = [
+            member.build(
+                names, n_timesteps, allow_missing_variables=allow_missing_variables
+            )[0]
+            for member in self.concat
+        ]
+        dataset = XarrayConcat(datasets, strict=self.strict)
+        return dataset, dataset.properties

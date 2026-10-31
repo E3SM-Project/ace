@@ -7,7 +7,10 @@ from fme.core.dataset.dataset import DatasetABC
 from fme.core.dataset.merged import MergeDatasetConfig
 from fme.core.dataset.properties import DatasetProperties
 from fme.core.dataset.schedule import IntSchedule
-from fme.core.dataset.time_augment import TimeAugmentDatasetConfig
+from fme.core.dataset.time_augment import (
+    ConcatTimeAugmentDatasetConfig,
+    TimeAugmentDatasetConfig,
+)
 from fme.core.dataset.xarray import XarrayDataConfig
 from fme.core.distributed import Distributed
 
@@ -22,7 +25,9 @@ class DataLoaderConfig:
             or a sequence of datasets to be concatenated using the keyword `concat`,
             or datasets from different sources to be merged using the keyword `merge`,
             or a dataset with fields added from a dataset with a different
-            time step (see `TimeAugmentDatasetConfig`).
+            time step (see `TimeAugmentDatasetConfig`), or a sequence of those
+            to be concatenated using the keyword `concat` (see
+            `ConcatTimeAugmentDatasetConfig`).
         batch_size: Number of samples per batch.
         num_data_workers: Number of parallel workers to use for data loading.
         prefetch_factor: how many batches a single data worker will attempt to
@@ -64,6 +69,7 @@ class DataLoaderConfig:
         | MergeDatasetConfig
         | XarrayDataConfig
         | TimeAugmentDatasetConfig
+        | ConcatTimeAugmentDatasetConfig
     )
     batch_size: int
     num_data_workers: int = 0

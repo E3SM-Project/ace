@@ -13,7 +13,10 @@ from fme.ace.data_loading.inference import (
     TimestampList,
 )
 from fme.ace.requirements import DataRequirements
-from fme.core.dataset.time_augment import TimeAugmentDatasetConfig
+from fme.core.dataset.time_augment import (
+    ConcatTimeAugmentDatasetConfig,
+    TimeAugmentDatasetConfig,
+)
 from fme.core.dataset.xarray import XarrayDataConfig
 from fme.coupled.data_loading.batch_data import CoupledBatchData, CoupledPrognosticState
 from fme.coupled.data_loading.config import CoupledDatasetWithOptionalOceanConfig
@@ -443,4 +446,27 @@ def test_coupled_forcing_loader_rejects_time_augmented_dataset():
         CoupledForcingDataLoaderConfig(
             atmosphere=ForcingDataLoaderConfig(dataset=xarray),
             ocean=ForcingDataLoaderConfig(dataset=augmented),
+        )
+
+
+def test_coupled_forcing_loader_rejects_concatenated_time_augmented_dataset():
+    xarray = XarrayDataConfig(data_path="unused")
+    member = TimeAugmentDatasetConfig(
+        base=xarray, source=xarray, names=["x"], mode="hold"
+    )
+    concatenated = ConcatTimeAugmentDatasetConfig(concat=[member, member])
+    # The forcing loader's dataset union excludes a concatenation, so a YAML
+    # config cannot give one; these check the guard against one built in code.
+    with pytest.raises(ValueError, match="ConcatTimeAugmentDatasetConfig"):
+        CoupledForcingDataLoaderConfig(
+            atmosphere=ForcingDataLoaderConfig(
+                dataset=concatenated  # type: ignore[arg-type]
+            )
+        )
+    with pytest.raises(ValueError, match="ConcatTimeAugmentDatasetConfig"):
+        CoupledForcingDataLoaderConfig(
+            atmosphere=ForcingDataLoaderConfig(dataset=xarray),
+            ocean=ForcingDataLoaderConfig(
+                dataset=concatenated  # type: ignore[arg-type]
+            ),
         )

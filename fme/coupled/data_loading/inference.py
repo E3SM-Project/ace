@@ -18,7 +18,10 @@ from fme.core.dataset.dummy import DummyDataset
 from fme.core.dataset.merged import MergedXarrayDataset
 from fme.core.dataset.properties import DatasetProperties
 from fme.core.dataset.time import TimeSlice
-from fme.core.dataset.time_augment import TimeAugmentDatasetConfig
+from fme.core.dataset.time_augment import (
+    ConcatTimeAugmentDatasetConfig,
+    TimeAugmentDatasetConfig,
+)
 from fme.core.dataset.xarray import XarraySubset
 from fme.core.distributed import Distributed
 from fme.core.typing_ import Slice
@@ -220,13 +223,16 @@ class CoupledForcingDataLoaderConfig:
         # does the time alignment that TimeAugmentDatasetConfig emulates for
         # standalone runs, so the coupled datasets take no such wrapper.
         for name, loader in (("atmosphere", self.atmosphere), ("ocean", self.ocean)):
+            # a concatenation is not in the forcing loader's dataset union, but
+            # can still be passed in code
             if loader is not None and isinstance(
-                loader.dataset, TimeAugmentDatasetConfig
+                loader.dataset,
+                TimeAugmentDatasetConfig | ConcatTimeAugmentDatasetConfig,
             ):
                 raise ValueError(
                     f"The coupled {name} forcing dataset may not be a "
-                    "TimeAugmentDatasetConfig: coupled runs read each component's "
-                    "own data and the coupler aligns them in time."
+                    f"{type(loader.dataset).__name__}: coupled runs read each "
+                    "component's own data and the coupler aligns them in time."
                 )
 
     def build_inference_config(
