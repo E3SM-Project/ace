@@ -1,9 +1,11 @@
 import dataclasses
+import pathlib
 
 import dacite
 import numpy as np
 import pytest
 import torch
+import xarray as xr
 
 from fme.core.dataset.concat import ConcatDatasetConfig
 from fme.core.dataset.merged import MergeDatasetConfig, MergeNoConcatDatasetConfig
@@ -815,3 +817,79 @@ def test_concat_config_allows_members_that_differ_otherwise():
             ),
         ]
     )
+
+
+def _hold_ensemble(
+    tmp_path,
+) -> tuple[list[EndStampedData], ConcatTimeAugmentDatasetConfig]:
+    """Two ensemble members, each holding its own ocean, and their
+    concatenation; returns each member's atmosphere and the config."""
+    atmospheres = []
+    configs = []
+    for label, offset in (("0101", 0.0), ("0301", 100.0)):
+        ocean, atmosphere = _write_member(tmp_path / label, offset=offset)
+        atmospheres.append(atmosphere)
+        configs.append(
+            TimeAugmentDatasetConfig(
+                base=dataclasses.replace(
+                    atmosphere.config, subset=TimeSlice("2000-01-06")
+                ),
+                source=ocean.config,
+                names=["sst"],
+                mode="hold",
+            )
+        )
+    return atmospheres, ConcatTimeAugmentDatasetConfig(concat=configs)
+
+
+def test_concat_allows_missing_variables_in_each_member(tmp_path):
+    _, config = _hold_ensemble(tmp_path)
+    names = ["TS", "sst", "absent"]
+    n_timesteps = IntSchedule.from_constant(2)
+    with pytest.raises(ValueError, match="absent"):
+        config.build(names, n_timesteps)
+    dataset, _ = config.build(names, n_timesteps, allow_missing_variables=True)
+    alone = [
+        member.build(names, n_timesteps, allow_missing_variables=True)[0]
+        for member in config.concat
+    ]
+    _assert_concatenates(dataset, alone, _SIX_HOURS)
+    missing = dataset[0][4]
+    assert missing is not None and "absent" in missing
+
+
+def test_concat_strict_checks_that_members_agree(tmp_path):
+    atmospheres, config = _hold_ensemble(tmp_path)
+    path = next(pathlib.Path(atmospheres[1].config.data_path).glob("*.nc"))
+    with xr.open_dataset(path, decode_times=False) as ds:
+        ds = ds.load()
+    ds["TS"].attrs["units"] = "K"
+    ds.to_netcdf(path)
+    n_timesteps = IntSchedule.from_constant(2)
+    with pytest.raises(ValueError, match="Inconsistent metadata"):
+        config.build(["TS", "sst"], n_timesteps)
+    with pytest.warns(UserWarning, match="Inconsistent metadata"):
+        dataset, _ = dataclasses.replace(config, strict=False).build(
+            ["TS", "sst"], n_timesteps
+        )
+    assert len(dataset) == sum(
+        len(member.build(["TS", "sst"], n_timesteps)[0]) for member in config.concat
+    )
+
+
+def _zarr_member(field: str) -> TimeAugmentDatasetConfig:
+    zarr = XarrayDataConfig(data_path="z", file_pattern="data.zarr", engine="zarr")
+    return _concat_member(**{field: zarr})
+
+
+@pytest.mark.parametrize(
+    "concat, expected",
+    [
+        ([_concat_member(), _concat_member()], False),
+        ([_zarr_member("base"), _concat_member()], True),
+        ([_concat_member(), _zarr_member("base")], True),
+        ([_concat_member(), _zarr_member("source")], True),
+    ],
+)
+def test_concat_zarr_engine_used_by_any_member(concat, expected):
+    assert ConcatTimeAugmentDatasetConfig(concat=concat).zarr_engine_used is expected

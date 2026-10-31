@@ -14,6 +14,7 @@ from fme.ace.data_loading.getters import (
     get_inference_data,
 )
 from fme.ace.data_loading.inference import (
+    ExplicitIndices,
     ForcingDataLoaderConfig,
     InferenceDataLoaderConfig,
 )
@@ -306,3 +307,30 @@ def test_inference_loaders_reject_concatenated_time_augmented_datasets(
             {"dataset": {"concat": [_time_augment_dict()]}, **extra},
             config=dacite.Config(strict=True),
         )
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    [
+        ConcatDatasetConfig(concat=[XarrayDataConfig(data_path="x")]),
+        dacite.from_dict(
+            ConcatTimeAugmentDatasetConfig,
+            {"concat": [_time_augment_dict(period) for period in _PERIODS]},
+            config=dacite.Config(strict=True),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "loader_type, extra",
+    [
+        (InferenceDataLoaderConfig, {"start_indices": ExplicitIndices([0])}),
+        (ForcingDataLoaderConfig, {}),
+    ],
+)
+def test_inference_loaders_reject_a_concatenation_built_in_code(
+    dataset, loader_type, extra
+):
+    # The dataset unions exclude a concatenation, so only code (e.g. reusing a
+    # training loader's dataset) can pass one; the type is wrong on purpose.
+    with pytest.raises(ValueError, match="cannot be used for inference"):
+        loader_type(dataset=dataset, **extra)  # type: ignore[arg-type]
