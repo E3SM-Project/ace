@@ -808,6 +808,135 @@ def test_train_on_batch_with_sst_field():
         )
 
 
+class _ReplayNext(torch.nn.Module):
+    """Returns its second input channel, the next time's data."""
+
+    def forward(self, x):
+        return x[:, 1:2]
+
+
+def _replay_next_sst_field_training(
+    prescribe_sst_in_loss_target: bool,
+    interpolate: bool = True,
+    n_time: int = 4,
+    **train_config_kwargs,
+) -> tuple[TrainStepper, BatchData]:
+    """A train stepper whose network returns the data's next "a" as its
+    unprescribed output, which each step blends with "sst" over the fractional
+    "mask" (with cells at 0 and 1), and a batch for it."""
+    torch.manual_seed(0)
+    data: BatchData = get_data(
+        ["a", "a_next", "mask", "sst"], n_samples=3, n_time=n_time
+    ).data
+    data.data["a_next"][:, :-1] = data.data["a"][:, 1:]
+    data.data["mask"].uniform_()
+    data.data["mask"][..., 0] = 0.0
+    data.data["mask"][..., 1] = 1.0
+    ocean = OceanConfig(
+        "a", "mask", interpolate=interpolate, sea_surface_temperature_name="sst"
+    )
+    config = StepperConfig(
+        step=StepSelector(
+            type="single_module",
+            config=dataclasses.asdict(
+                SingleModuleStepConfig(
+                    builder=ModuleSelector(
+                        type="prebuilt", config={"module": _ReplayNext()}
+                    ),
+                    in_names=["a", "a_next"],
+                    out_names=["a"],
+                    normalization=trivial_network_and_loss_normalization(
+                        {"a", "a_next"}
+                    ),
+                    ocean=ocean,
+                )
+            ),
+        ),
+    )
+    train_config_kwargs.setdefault("loss", StepLossConfig(type="MSE"))
+    stepper = _get_train_stepper(
+        config,
+        prescribe_sst_in_loss_target=prescribe_sst_in_loss_target,
+        **train_config_kwargs,
+    )
+    return stepper, data
+
+
+@pytest.mark.parametrize("interpolate", [True, False])
+@pytest.mark.parametrize(
+    "train_config_kwargs",
+    [
+        pytest.param({}, id="MSE"),
+        pytest.param({"optimize_last_step_only": True}, id="last_step_only"),
+        pytest.param(
+            {"loss": StepLossConfig(type="EnsembleLoss"), "n_ensemble": 2},
+            id="EnsembleLoss",
+        ),
+    ],
+)
+def test_sst_field_loss_is_zero_when_states_equal_training_inputs(
+    interpolate: bool, train_config_kwargs: dict
+):
+    """With prescribe_sst_in_loss_target, a model whose rollout state at each
+    time equals the training initial condition of a sample starting at that
+    time has zero loss at every step, so the states the loss trains toward
+    are the ones the network is trained on."""
+    stepper, data = _replay_next_sst_field_training(
+        prescribe_sst_in_loss_target=True,
+        interpolate=interpolate,
+        **train_config_kwargs,
+    )
+    stepped = stepper.train_on_batch(data, optimization=NullOptimization())
+    n_steps = data.n_timesteps - 1
+    for step in range(n_steps):
+        torch.testing.assert_close(
+            stepped.metrics[f"loss_step_{step}"], torch.tensor(0.0, device=DEVICE)
+        )
+        sample = data.select_time_slice(slice(step + 1, step + 2))
+        ic = stepper._stepper.prescribe_rollout_ic_sst(
+            sample.get_start({"a"}, n_ic_timesteps=1), sample
+        )
+        # index 0 of gen_data is the prepended initial condition
+        torch.testing.assert_close(
+            stepped.gen_data["a"][:, 0, step + 1], ic.as_batch_data().data["a"][:, 0]
+        )
+    # the metrics are still computed against the raw data
+    torch.testing.assert_close(stepped.target_data["a"][:, 0], data.data["a"])
+
+
+def test_sst_field_loss_target_is_the_data_by_default():
+    """Without prescribe_sst_in_loss_target, the loss target is the data's
+    unblended surface temperature at every step, as before the option
+    existed."""
+    stepper, data = _replay_next_sst_field_training(prescribe_sst_in_loss_target=False)
+    stepped = stepper.train_on_batch(data, optimization=NullOptimization())
+    for step in range(data.n_timesteps - 1):
+        expected = (
+            (stepped.gen_data["a"][:, 0, step + 1] - data.data["a"][:, step + 1]) ** 2
+        ).mean()
+        assert expected > 0
+        torch.testing.assert_close(stepped.metrics[f"loss_step_{step}"], expected)
+
+
+def test_prescribe_sst_in_loss_target_requires_sst_field():
+    config = _get_stepper_config(
+        ["a"], ["a"], ocean_config=OceanConfig("a", "mask", interpolate=True)
+    )
+    with pytest.raises(ValueError, match="sea_surface_temperature_name"):
+        _get_train_stepper(config, prescribe_sst_in_loss_target=True)
+
+
+def test_prescribe_sst_in_loss_target_rejects_prescribed_surface_temperature():
+    config = _get_stepper_config(
+        ["a"],
+        ["a"],
+        ocean_config=SST_FIELD_OCEAN_CONFIG,
+        prescribed_prognostic_names=["a"],
+    )
+    with pytest.raises(ValueError, match="prescribed_prognostic_names"):
+        _get_train_stepper(config, prescribe_sst_in_loss_target=True)
+
+
 def test_predict_with_sst_field_blends_initial_condition_once():
     """predict blends the initial condition only at the start of a rollout, so
     a rollout split across two predict calls equals one call."""

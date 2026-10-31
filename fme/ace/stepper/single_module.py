@@ -1057,6 +1057,29 @@ class Stepper:
             return initial_condition
         return self.prescribe_ic_sst(initial_condition, forcing)
 
+    def prescribe_target_sst(self, target_data: TensorMapping) -> TensorDict:
+        """Prescribe the sea surface temperature on the loss target's surface
+        temperature with the step's prescriber, as each step prescribes it on
+        its output (see ``TrainStepperConfig.prescribe_sst_in_loss_target``).
+
+        Args:
+            target_data: The loss target, with the SST and the ocean fraction
+                at the same times.
+
+        Raises:
+            ValueError: if the ocean config does not set
+                ``sea_surface_temperature_name``.
+        """
+        ocean = self._config.get_ocean()
+        if ocean is None or ocean.sea_surface_temperature_name is None:
+            raise ValueError(
+                "Prescribing the SST on the loss target requires an ocean "
+                "config with sea_surface_temperature_name."
+            )
+        return self.prescribe_sst(
+            mask_data=target_data, gen_data=target_data, target_data=target_data
+        )
+
     def _mark_sst_prescribed(self, state: PrognosticState) -> PrognosticState:
         """Mark a predicted end state as carrying the prescribed SST, when the
         SST is read from its own field, so ``prescribe_rollout_ic_sst`` leaves
@@ -1659,6 +1682,24 @@ class TrainStepperConfig:
         parameter_init: The parameter initialization configuration for fine-tuning.
         corrector_loss: Optional configuration for consuming the corrector's
             correction deltas in the loss.
+        prescribe_sst_in_loss_target: Whether to blend the sea surface
+            temperature into the loss target's surface temperature as each
+            step blends it into its output, from the target time's SST and
+            ocean fraction. Without it, the target at a fractional ocean cell
+            is the data's unblended surface temperature while the training
+            initial condition and every rollout state are blended, so the
+            loss trains the unprescribed output toward
+            ``(TS - f * SST) / (1 - f)``, unbounded as f approaches 1.
+            Requires the ocean config to set sea_surface_temperature_name,
+            and the surface temperature not to be a prescribed prognostic
+            (whose raw-data overwrite would then differ from the target by a
+            constant). It changes the loss, so the training loss, the inline
+            validation loss and its per-channel losses (which select the best
+            checkpoint) are not comparable between runs with and without it,
+            nor with an evaluator's loss (``InferenceEvaluatorConfig``'s
+            stepper_training defaults to off). Other metrics are computed
+            against the raw data either way. Off by default, which keeps the
+            objective of runs trained before it existed.
     """
 
     loss: StepLossConfig = dataclasses.field(default_factory=lambda: StepLossConfig())
@@ -1670,6 +1711,7 @@ class TrainStepperConfig:
         default_factory=lambda: ParameterInitializationConfig()
     )
     corrector_loss: CorrectorLossConfig | None = None
+    prescribe_sst_in_loss_target: bool = False
 
     def __post_init__(self):
         if self.pushforward_steps < 0:
@@ -1803,6 +1845,27 @@ class TrainStepper(
             stepper: The underlying stepper for inference operations.
             config: Training-specific configuration.
         """
+        if config.prescribe_sst_in_loss_target:
+            # Checked here, not in TrainStepperConfig.__post_init__: the ocean
+            # config belongs to the stepper config, which may only be known
+            # once a checkpoint is loaded (CheckpointStepperConfig).
+            ocean = stepper.config.get_ocean()
+            if ocean is None or ocean.sea_surface_temperature_name is None:
+                raise ValueError(
+                    "prescribe_sst_in_loss_target requires the stepper's ocean "
+                    "config to set sea_surface_temperature_name: without it "
+                    "the SST is the target's own surface temperature."
+                )
+            if (
+                ocean.surface_temperature_name
+                in stepper.get_prescribed_prognostic_names()
+            ):
+                raise ValueError(
+                    "prescribe_sst_in_loss_target cannot be used with "
+                    f"{ocean.surface_temperature_name!r} in "
+                    "prescribed_prognostic_names: the output is then the raw "
+                    "data, which the blended target would differ from."
+                )
         self._stepper = stepper
         self._config = config
         self._loss_schedule = LossSchedule(
@@ -1926,6 +1989,11 @@ class TrainStepper(
             data_mask=forcing_ensemble_data.data_mask,
             stepper_state=input_ensemble_data.stepper_state,
         )
+        loss_target = (
+            self._stepper.prescribe_target_sst(target_data.data)
+            if self._config.prescribe_sst_in_loss_target
+            else target_data.data
+        )
         output_list: list[EnsembleTensorDict] = []
         output_iterator = iter(output_generator)
         weighted_sums: dict[str, torch.Tensor] = {}
@@ -1950,10 +2018,7 @@ class TrainStepper(
                     n_ensemble=n_ensemble,
                 )
                 target_step = add_ensemble_dim(
-                    {
-                        k: v.select(self.TIME_DIM, step)
-                        for k, v in target_data.data.items()
-                    }
+                    {k: v.select(self.TIME_DIM, step) for k, v in loss_target.items()}
                 )
                 step_total_loss = self._accumulate_step_loss(
                     gen_step=gen_step,

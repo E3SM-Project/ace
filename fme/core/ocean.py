@@ -117,7 +117,9 @@ class OceanConfig:
             prescription, so a window's first input equals the standalone one;
             the only difference is the output at a window's last time, which
             the coupler prescribes with that window's SST and standalone with
-            the next one; see fme/coupled/test_replay_equivalence.py). The field is
+            the next one; see fme/coupled/test_replay_equivalence.py). The
+            loss target is blended too only with
+            ``stepper_training.prescribe_sst_in_loss_target``. The field is
             required from the data but is not a network input unless it is
             also listed in in_names. It must be finite everywhere, so fill it
             off the ocean mask as the coupler fills the fields it supplies:
