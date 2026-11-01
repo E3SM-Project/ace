@@ -22,7 +22,11 @@ from fme.core.corrector.state import CorrectorState
 from fme.core.corrector.utils import ForcePositive, replace_value_keep_gradient
 from fme.core.dataset_info import DatasetInfo, MissingDatasetInfo
 from fme.core.gridded_ops import GriddedOperations
-from fme.core.ocean_data import HasOceanDepthIntegral, OceanData
+from fme.core.ocean_data import (
+    OCEAN_FIELD_NAME_PREFIXES,
+    HasOceanDepthIntegral,
+    OceanData,
+)
 from fme.core.registry.corrector import CorrectorSelector
 from fme.core.spatial_mask_provider import (
     NullSpatialMaskProvider,
@@ -137,11 +141,24 @@ class OceanHeatContentBudgetConfig:
             into the ocean when conserving the heat content. This can be useful
             for correcting errors in heat budget in target data. The same
             additional heating is imposed at all time steps and grid cells.
+        temperature_prefix: Name prefix of the potential temperature levels
+            (``<prefix>0``, ``<prefix>1``, ...) whose heat content is
+            conserved and which are corrected. Must end in "_".
 
     """
 
     method: Literal["scaled_temperature"]
     constant_unaccounted_heating: float = 0.0
+    temperature_prefix: str = "thetao_"
+
+    def __post_init__(self):
+        if len(self.temperature_prefix) < 2 or not self.temperature_prefix.endswith(
+            "_"
+        ):
+            raise ValueError(
+                "temperature_prefix must be a name followed by '_' (levels are "
+                f"named <prefix><level>), got {self.temperature_prefix!r}."
+            )
 
 
 def _require_sea_surface_fraction_weighting(
@@ -330,6 +347,7 @@ class OceanHeatContentCorrection:
     timestep_seconds: float
     method: Literal["scaled_temperature"]
     unaccounted_heating: float
+    temperature_prefix: str = "thetao_"
 
     def __call__(
         self,
@@ -358,6 +376,7 @@ class OceanHeatContentCorrection:
             self.timestep_seconds,
             self.method,
             self.unaccounted_heating,
+            self.temperature_prefix,
         )
         return corrected, corrector_state
 
@@ -555,6 +574,7 @@ class OceanCorrectorConfig(CorrectorConfigABC):
                     timestep_seconds,
                     self.ocean_heat_content_correction.method,
                     self.ocean_heat_content_correction.constant_unaccounted_heating,
+                    self.ocean_heat_content_correction.temperature_prefix,
                 )
             )
         if self.ocean_salt_content_correction is not None:
@@ -665,6 +685,7 @@ def _force_conserve_ocean_heat_content(
     timestep_seconds: float,
     method: Literal["scaled_temperature"] = "scaled_temperature",
     unaccounted_heating: float = 0.0,
+    temperature_prefix: str = "thetao_",
 ) -> TensorDict:
     """Scale the generated temperature to conserve global ocean heat content.
 
@@ -674,7 +695,8 @@ def _force_conserve_ocean_heat_content(
 
     with a the cell area, s the sea surface fraction, H the column heat
     content per unit ocean area and F the net energy flux into the ocean
-    (including unaccounted heating) per unit total cell area.
+    (including unaccounted heating) per unit total cell area. The potential
+    temperature levels are those named ``<temperature_prefix><level>``.
     """
     if method != "scaled_temperature":
         raise NotImplementedError(
@@ -685,12 +707,16 @@ def _force_conserve_ocean_heat_content(
             "Net downward surface heat flux cannot be present in both gen_data and "
             "forcing_data."
         )
-    input = OceanData(input_data, vertical_coordinate)
+    prefixes = {
+        **OCEAN_FIELD_NAME_PREFIXES,
+        "sea_water_potential_temperature": [temperature_prefix],
+    }
+    input = OceanData(input_data, vertical_coordinate, prefixes)
     if input.ocean_heat_content is None:
         raise ValueError(
             "ocean_heat_content is required to force ocean heat content conservation"
         )
-    gen = OceanData(gen_data, vertical_coordinate)
+    gen = OceanData(gen_data, vertical_coordinate, prefixes)
     forcing = OceanData(forcing_data)
     global_gen_ocean_heat_content = area_weighted_mean(
         gen.ocean_heat_content * forcing.sea_surface_fraction,
@@ -734,7 +760,7 @@ def _force_conserve_ocean_heat_content(
     out: TensorDict = {}
     n_levels = gen.sea_water_potential_temperature.shape[-1]
     for k in range(n_levels):
-        name = f"thetao_{k}"
+        name = f"{temperature_prefix}{k}"
         out[name] = gen.data[name] * heat_content_correction_ratio
     if "sst" in gen.data:
         out["sst"] = (  # assuming sst in Kelvin

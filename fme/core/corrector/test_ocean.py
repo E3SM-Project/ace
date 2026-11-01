@@ -1284,3 +1284,54 @@ def test_zos_global_mean_correction_config_round_trip():
         reference_global_mean=0.0
     )
     assert OceanCorrectorConfig.from_state({}).zos_global_mean_correction is None
+
+
+def test_ocean_heat_content_correction_temperature_prefix():
+    """A temperature_prefix other than thetao_ corrects the levels under that
+    prefix exactly as thetao_ levels are corrected, and only those."""
+    case = _partial_land_ohc_budget_case("input")
+    dt = 5 * 86400.0
+
+    def corrected(prefix: str) -> dict[str, torch.Tensor]:
+        def rename(data: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            return {
+                (k.replace("thetao_", prefix) if k.startswith("thetao_") else k): v
+                for k, v in data.items()
+            }
+
+        config = OceanCorrectorConfig(
+            ocean_heat_content_correction=OceanHeatContentBudgetConfig(
+                method="scaled_temperature", temperature_prefix=prefix
+            )
+        )
+        corrector = config._build(
+            case.ops, case.depth_coordinate, datetime.timedelta(seconds=dt)
+        )
+        gen = rename(case.gen_data)
+        gen["thetao_0"] = torch.full_like(gen[f"{prefix}0"], 7.0)
+        result = corrector(rename(case.input_data), gen, case.forcing_data, None)
+        return result.corrected
+
+    reference = OceanCorrectorConfig(
+        ocean_heat_content_correction=OceanHeatContentBudgetConfig(
+            method="scaled_temperature"
+        )
+    )._build(case.ops, case.depth_coordinate, datetime.timedelta(seconds=dt))
+    expected = reference(
+        case.input_data, case.gen_data, case.forcing_data, None
+    ).corrected
+    out = corrected("temperatureCoarsened_")
+    for k in range(3):
+        torch.testing.assert_close(
+            out[f"temperatureCoarsened_{k}"], expected[f"thetao_{k}"]
+        )
+    # a thetao_ field outside the prefix is not touched
+    torch.testing.assert_close(out["thetao_0"], torch.full_like(out["thetao_0"], 7.0))
+
+
+@pytest.mark.parametrize("prefix", ["", "thetao"])
+def test_ocean_heat_content_budget_config_rejects_bad_temperature_prefix(prefix):
+    with pytest.raises(ValueError, match="temperature_prefix"):
+        OceanHeatContentBudgetConfig(
+            method="scaled_temperature", temperature_prefix=prefix
+        )
