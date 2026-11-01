@@ -125,6 +125,8 @@ class StandaloneComponentCheckpointsConfig:
         ocean_stepper_override: Optional overrides when loading the ocean Stepper.
         atmosphere_stepper_override: Optional overrides when loading the atmosphere
             Stepper (e.g. prescribed_prognostic_names for inference).
+        ocean_forcings_from_atmosphere: Ocean forcings built from the
+            atmosphere's outputs (see CoupledStepperConfig).
 
     """
 
@@ -134,6 +136,9 @@ class StandaloneComponentCheckpointsConfig:
     ocean_fraction_prediction: CoupledOceanFractionConfig | None = None
     ocean_stepper_override: StepperOverrideConfig | None = None
     atmosphere_stepper_override: StepperOverrideConfig | None = None
+    ocean_forcings_from_atmosphere: dict[str, dict[str, float]] = dataclasses.field(
+        default_factory=dict
+    )
 
     def load_stepper_config(self) -> CoupledStepperConfig:
         return CoupledStepperConfig(
@@ -151,6 +156,7 @@ class StandaloneComponentCheckpointsConfig:
             ),
             sst_name=self.sst_name,
             ocean_fraction_prediction=self.ocean_fraction_prediction,
+            ocean_forcings_from_atmosphere=dict(self.ocean_forcings_from_atmosphere),
         )
 
     def load_stepper(self, use_ema_if_available: bool = False) -> CoupledStepper:

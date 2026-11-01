@@ -711,6 +711,13 @@ class StepperConfig:
         return self.step.get_next_step_forcing_names()
 
     @property
+    def corrector_forcing_names(self) -> list[str]:
+        """Names of input-only variables read by the corrector only, never by
+        the network.
+        """
+        return self.step.get_corrector_forcing_names()
+
+    @property
     def prognostic_names(self) -> frozenset[str]:
         """Names of variables which both inputs and outputs."""
         return self.step.prognostic_names

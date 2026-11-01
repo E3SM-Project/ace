@@ -285,6 +285,9 @@ class SingleModuleStepConfig(StepConfigABC):
         """Names of input-only variables which come from the output timestep."""
         return self.next_step_forcing_names
 
+    def get_corrector_forcing_names(self) -> list[str]:
+        return list(self.corrector_forcing_names)
+
     @property
     def diagnostic_names(self) -> frozenset[str]:
         """Names of variables which are outputs only."""

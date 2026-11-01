@@ -92,6 +92,12 @@ class StepConfigABC(abc.ABC):
     def get_next_step_forcing_names(self) -> list[str]:
         pass
 
+    def get_corrector_forcing_names(self) -> list[str]:
+        """Names of input-only variables read by the corrector only, never by
+        the network.
+        """
+        return []
+
     @abc.abstractmethod
     def get_loss_normalizer(
         self,
@@ -205,6 +211,9 @@ class StepSelector(StepConfigABC):
 
     def get_next_step_forcing_names(self) -> list[str]:
         return self._step_config_instance.get_next_step_forcing_names()
+
+    def get_corrector_forcing_names(self) -> list[str]:
+        return self._step_config_instance.get_corrector_forcing_names()
 
     @property
     def input_names(self) -> frozenset[str]:

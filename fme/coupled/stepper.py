@@ -309,6 +309,21 @@ class CoupledStepperConfig:
             ocean fraction to replace the ocean fraction variable specified in the
             atmosphere's OceanConfig. If the atmosphere uses the ocean fraction as
             an ML forcing, the generated ocean fraction is also passed as an input.
+        ocean_forcings_from_atmosphere: Ocean forcings the coupler builds as
+            linear combinations of the atmosphere's outputs, as a mapping from
+            the ocean forcing name to {atmosphere output name: coefficient},
+            averaged over the ocean step window like the other
+            atmosphere-to-ocean forcings. For example, a net downward heat flux
+            ``{"hfds": {"FSNS": 1, "FLDS": 1, "FLUS": -1, "LHFLX": -1,
+            "SHFLX": -1}}`` (the atmosphere's cell-mean fluxes). Each name must
+            be an ocean input-only next-step forcing and not an atmosphere
+            output. These forcings are never read from the ocean data.
+
+    The ocean's corrector forcings (``corrector_forcing_names``, e.g. the flux
+    an ocean heat content corrector closes its budget with) must come from the
+    atmosphere, as an atmosphere output or one of
+    ``ocean_forcings_from_atmosphere``: read from the ocean data, the coupled
+    budget would close on the target model's own flux.
 
     """
 
@@ -316,9 +331,13 @@ class CoupledStepperConfig:
     atmosphere: ComponentConfig
     sst_name: str = "sst"
     ocean_fraction_prediction: CoupledOceanFractionConfig | None = None
+    ocean_forcings_from_atmosphere: dict[str, dict[str, float]] = dataclasses.field(
+        default_factory=dict
+    )
 
     def __post_init__(self):
         self._validate_component_configs()
+        self._validate_ocean_forcings_from_atmosphere()
 
         atmosphere_ocean_config = self.atmosphere.stepper.get_ocean()
         if atmosphere_ocean_config is None:
@@ -347,7 +366,7 @@ class CoupledStepperConfig:
         self._ocean_forcing_exogenous_names = list(
             self.ocean.stepper.input_only_names.difference(
                 self.atmosphere.stepper.output_names
-            )
+            ).difference(self.ocean_forcings_from_atmosphere)
         )
         unfiltered_atmosphere_forcing_names = list(
             self.atmosphere.stepper.input_only_names.difference(
@@ -407,7 +426,9 @@ class CoupledStepperConfig:
             self._all_atmosphere_names = unfiltered_all_atmosphere_names
         # NOTE: this removes "shared" forcings from the ocean data requirements
         self._all_ocean_names = list(
-            self.ocean.stepper.all_names.difference(self._all_atmosphere_names)
+            self.ocean.stepper.all_names.difference(
+                self._all_atmosphere_names
+            ).difference(self.ocean_forcings_from_atmosphere)
         )
         if self.ocean_fraction_prediction is not None:
             # NOTE: land_fraciton is necessary to derive sea_ice_fraction from
@@ -416,8 +437,62 @@ class CoupledStepperConfig:
                 self.ocean_fraction_prediction.land_fraction_name
             )
 
+        self._validate_ocean_corrector_forcings()
         self._validate_atmosphere_to_ocean_coupling()
         self.validate_prescribed_prognostic_names()
+
+    def _validate_ocean_forcings_from_atmosphere(self) -> None:
+        ocean = self.ocean.stepper
+        atmosphere_outputs = self.atmosphere.stepper.output_names
+        for name, terms in self.ocean_forcings_from_atmosphere.items():
+            if name not in ocean.input_only_names:
+                raise ValueError(
+                    f"ocean_forcings_from_atmosphere name '{name}' is not an "
+                    "input-only name of the ocean: "
+                    f"{sorted(ocean.input_only_names)}."
+                )
+            if name not in ocean.next_step_forcing_names:
+                raise ValueError(
+                    f"ocean_forcings_from_atmosphere name '{name}' must be in the "
+                    "ocean's next_step_forcing_names, like every forcing the "
+                    "atmosphere supplies: a window's forcing is the mean over "
+                    "the atmosphere steps that end it."
+                )
+            if name in atmosphere_outputs:
+                raise ValueError(
+                    f"ocean_forcings_from_atmosphere name '{name}' is also an "
+                    "atmosphere output, so it would have two sources."
+                )
+            if len(terms) == 0:
+                raise ValueError(
+                    f"ocean_forcings_from_atmosphere name '{name}' has no terms."
+                )
+            missing = sorted(set(terms) - set(atmosphere_outputs))
+            if missing:
+                raise ValueError(
+                    f"ocean_forcings_from_atmosphere name '{name}' combines "
+                    f"{missing}, which the atmosphere does not output. "
+                    f"Atmosphere output names: {sorted(atmosphere_outputs)}."
+                )
+
+    def _validate_ocean_corrector_forcings(self) -> None:
+        """Raise if an ocean corrector forcing would be read from the ocean
+        forcing data instead of coming from the atmosphere.
+        """
+        from_data = sorted(
+            set(self.ocean.stepper.corrector_forcing_names).intersection(
+                self._ocean_forcing_exogenous_names
+            )
+        )
+        if from_data:
+            raise ValueError(
+                f"The ocean's corrector forcings {from_data} are neither "
+                "atmosphere outputs nor ocean_forcings_from_atmosphere, so they "
+                "would be read from the ocean forcing data. A corrector closing a "
+                "budget with the target model's own flux makes the coupled "
+                "budget agree by construction; build them from the atmosphere's "
+                "outputs with ocean_forcings_from_atmosphere."
+            )
 
     def _validate_atmosphere_to_ocean_coupling(self) -> None:
         """Raise if no atmosphere output reaches the ocean.
@@ -442,8 +517,15 @@ class CoupledStepperConfig:
             f"ocean -> atmosphere {sorted(self._ocean_to_atmosphere_forcing_names)}"
         )
         next_step = set(self.ocean.stepper.next_step_forcing_names)
-        unmatched = sorted(next_step - set(self.atmosphere.stepper.output_names))
-        if self._atmosphere_to_ocean_forcing_names:
+        unmatched = sorted(
+            next_step
+            - set(self.atmosphere.stepper.output_names)
+            - set(self.ocean_forcings_from_atmosphere)
+        )
+        supplied = self._atmosphere_to_ocean_forcing_names or list(
+            self.ocean_forcings_from_atmosphere
+        )
+        if supplied:
             if unmatched:
                 # Only a warning: a next-step forcing may legitimately come
                 # from the ocean's own forcing window rather than from the
@@ -1283,6 +1365,12 @@ class CoupledStepper:
                 for k in self._shared_forcing_exogenous_names
             },
         }
+        for name, terms in self._config.ocean_forcings_from_atmosphere.items():
+            combined = sum(
+                coefficient * atmos_gen[term] for term, coefficient in terms.items()
+            )
+            assert isinstance(combined, torch.Tensor)  # terms is not empty
+            forcings_from_atmosphere[name] = combined.mean(time_dim, keepdim=True)
         # append or prepend nans depending on whether or not the forcing is a
         # "next step" forcing
         forcings_from_atmosphere = {

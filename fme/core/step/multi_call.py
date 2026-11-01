@@ -179,6 +179,9 @@ class MultiCallStepConfig(StepConfigABC):
     def get_next_step_forcing_names(self) -> list[str]:
         return self.wrapped_step.get_next_step_forcing_names()
 
+    def get_corrector_forcing_names(self) -> list[str]:
+        return self.wrapped_step.get_corrector_forcing_names()
+
     @property
     def output_names(self) -> frozenset[str]:
         return frozenset(

@@ -1320,6 +1320,8 @@ def get_stepper_config(
     atmosphere_sea_surface_temperature_name: str | None = None,
     atmosphere_interpolate_sst: bool = False,
     atmosphere_multi_call: MultiCallConfig | None = None,
+    ocean_corrector_forcing_names: list[str] | None = None,
+    ocean_forcings_from_atmosphere: dict[str, dict[str, float]] | None = None,
 ):
     # CoupledStepper requires that both component datasets include prognostic
     # surface temperature variables and that the atmosphere data includes an
@@ -1397,6 +1399,9 @@ def get_stepper_config(
                             in_names=ocean_in_names,
                             out_names=ocean_out_names,
                             next_step_forcing_names=next_step_forcing_names,
+                            corrector_forcing_names=list(
+                                ocean_corrector_forcing_names or []
+                            ),
                             prescribed_prognostic_names=ocean_prescribed,
                             normalization=trivial_network_and_loss_normalization(
                                 ocean_norm_names
@@ -1409,6 +1414,7 @@ def get_stepper_config(
         ),
         sst_name=sst_name_in_ocean_data,
         ocean_fraction_prediction=ocean_fraction_prediction,
+        ocean_forcings_from_atmosphere=dict(ocean_forcings_from_atmosphere or {}),
     )
     return config
 
@@ -1433,6 +1439,9 @@ def get_stepper_and_batch(
     atmosphere_interpolate_sst: bool = False,
     atmosphere_prescribed_prognostic_names: list[str] | None = None,
     atmosphere_multi_call: MultiCallConfig | None = None,
+    ocean_next_step_forcing_names: list[str] | None = None,
+    ocean_corrector_forcing_names: list[str] | None = None,
+    ocean_forcings_from_atmosphere: dict[str, dict[str, float]] | None = None,
 ):
     all_ocean_names = set(ocean_in_names + ocean_out_names)
     all_atmos_names = set(atmosphere_in_names + atmosphere_out_names)
@@ -1472,6 +1481,9 @@ def get_stepper_and_batch(
         atmosphere_interpolate_sst=atmosphere_interpolate_sst,
         atmosphere_prescribed_prognostic_names=atmosphere_prescribed_prognostic_names,
         atmosphere_multi_call=atmosphere_multi_call,
+        ocean_next_step_forcing_names=ocean_next_step_forcing_names,
+        ocean_corrector_forcing_names=ocean_corrector_forcing_names,
+        ocean_forcings_from_atmosphere=ocean_forcings_from_atmosphere,
     )
     dataset_info = CoupledDatasetInfoBuilder(
         vcoord=coupled_data.vertical_coord
@@ -3018,3 +3030,148 @@ def test_train_on_batch_evaluate_all_steps_with_stochastic_n_steps(
         assert {len(keys) for keys in atmos_key_sets} == {1, 4}
         for keys in atmos_key_sets:
             assert keys == {f"loss/atmosphere_step_{step}" for step in range(len(keys))}
+
+
+_NET_FLUX = {"hfds": {"FSNS": 1.0, "LHFLX": -1.0}}
+
+
+def _net_flux_config(**kwargs):
+    defaults: dict[str, Any] = dict(
+        ocean_in_names=["sst", "TAUX"],
+        ocean_out_names=["sst"],
+        atmosphere_in_names=["surface_temperature", "ocean_fraction"],
+        atmosphere_out_names=["surface_temperature", "TAUX", "FSNS", "LHFLX"],
+        ocean_next_step_forcing_names=["TAUX", "hfds"],
+        ocean_corrector_forcing_names=["hfds"],
+        ocean_forcings_from_atmosphere=_NET_FLUX,
+    )
+    return get_stepper_config(**{**defaults, **kwargs})
+
+
+@pytest.mark.parametrize("next_step_forcing_names", [["TAUX", "hfds"], ["TAUX"]])
+def test_corrector_forcing_read_from_ocean_data_raises(next_step_forcing_names):
+    """A corrector-only ocean forcing must come from the atmosphere: read from
+    the ocean data, a coupled heat budget would close on the target model's own
+    flux by construction."""
+    with pytest.raises(ValueError, match="corrector forcings"):
+        _net_flux_config(
+            ocean_forcings_from_atmosphere=None,
+            ocean_next_step_forcing_names=next_step_forcing_names,
+        )
+
+
+def test_corrector_forcing_may_be_an_atmosphere_output():
+    config = _net_flux_config(
+        atmosphere_out_names=["surface_temperature", "TAUX", "hfds"],
+        ocean_forcings_from_atmosphere=None,
+    )
+    assert sorted(config.atmosphere_to_ocean_forcing_names) == ["TAUX", "hfds"]
+
+
+def test_ocean_forcings_from_atmosphere_are_not_read_from_ocean_data():
+    config = _net_flux_config()
+    assert "hfds" not in config.ocean_forcing_exogenous_names
+    assert "hfds" not in config.ocean_forcing_window_names
+    requirements = config.get_evaluation_window_data_requirements(n_coupled_steps=2)
+    assert "hfds" not in requirements.ocean_requirements.names
+    assert "hfds" not in requirements.atmosphere_requirements.names
+    assert {"FSNS", "LHFLX"} <= set(requirements.atmosphere_requirements.names)
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        # not an ocean input
+        (dict(ocean_forcings_from_atmosphere={"x": {"FSNS": 1.0}}), "x"),
+        # a term the atmosphere does not output
+        (dict(ocean_forcings_from_atmosphere={"hfds": {"FLUS": 1.0}}), "FLUS"),
+        # not a next-step forcing: the window's flux is that of the step ending it
+        (dict(ocean_next_step_forcing_names=["TAUX"]), "next_step_forcing_names"),
+        # also an atmosphere output: two sources for one name
+        (
+            dict(
+                atmosphere_out_names=[
+                    "surface_temperature",
+                    "TAUX",
+                    "FSNS",
+                    "LHFLX",
+                    "hfds",
+                ]
+            ),
+            "atmosphere output",
+        ),
+        # empty combination
+        (dict(ocean_forcings_from_atmosphere={"hfds": {}}), "no terms"),
+    ],
+)
+def test_ocean_forcings_from_atmosphere_validation(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        _net_flux_config(**kwargs)
+
+
+def test__get_ocean_forcings_combines_atmosphere_outputs():
+    config = _net_flux_config()
+    vertical_coord = Mock(spec=CoupledVerticalCoordinate)
+    vertical_coord.atmosphere = NullVerticalCoordinate()
+    vertical_coord.ocean = NullVerticalCoordinate()
+    coupler = config.get_stepper(
+        CoupledDatasetInfoBuilder(vcoord=vertical_coord).dataset_info
+    )
+    device = fme.get_device()
+    ocean_data = {"sst": torch.rand(1, 2, N_LAT, N_LON, device=device)}
+    atmos_gen = {
+        name: torch.rand(1, 3, N_LAT, N_LON, device=device)
+        for name in ("TAUX", "FSNS", "LHFLX", "surface_temperature")
+    }
+    forcings = coupler._get_ocean_forcings(ocean_data, atmos_gen, {})
+    # a next-step forcing: the window mean over the atmosphere's steps
+    torch.testing.assert_close(
+        forcings["hfds"][:, 1], (atmos_gen["FSNS"] - atmos_gen["LHFLX"]).mean(dim=1)
+    )
+    assert torch.all(forcings["hfds"][:, 0].isnan())
+
+
+class _FirstChannel(torch.nn.Module):
+    """Repeats the first input channel n_out times, plus one."""
+
+    def __init__(self, n_out: int):
+        super().__init__()
+        self.n_out = n_out
+
+    def forward(self, x):
+        return x[:, :1].repeat(1, self.n_out, 1, 1) + 1
+
+
+def test_predict_paired_without_the_flux_in_ocean_data():
+    """The coupled ocean runs with its corrector flux built from the
+    atmosphere, without the flux in the ocean data."""
+    coupler, coupled_data, _, _ = get_stepper_and_batch(
+        ocean_builder=ModuleSelector(
+            type="prebuilt", config={"module": _FirstChannel(1)}
+        ),
+        atmosphere_builder=ModuleSelector(
+            type="prebuilt", config={"module": _FirstChannel(4)}
+        ),
+        ocean_in_names=["sst", "TAUX"],
+        ocean_out_names=["sst"],
+        atmosphere_in_names=["surface_temperature", "ocean_fraction"],
+        atmosphere_out_names=["surface_temperature", "TAUX", "FSNS", "LHFLX"],
+        n_forward_times_ocean=2,
+        n_forward_times_atmosphere=4,
+        n_samples=2,
+        ocean_next_step_forcing_names=["TAUX", "hfds"],
+        ocean_corrector_forcing_names=["hfds"],
+        ocean_forcings_from_atmosphere=_NET_FLUX,
+    )
+    data = coupled_data.data
+    assert "hfds" not in data.ocean_data.data
+    ic = CoupledPrognosticState(
+        atmosphere_data=data.atmosphere_data.get_start(
+            coupler.atmosphere.prognostic_names, n_ic_timesteps=1
+        ),
+        ocean_data=data.ocean_data.get_start(
+            coupler.ocean.prognostic_names, n_ic_timesteps=1
+        ),
+    )
+    paired, _ = coupler.predict_paired(ic, data)
+    assert torch.isfinite(paired.ocean_data.prediction["sst"]).all()
