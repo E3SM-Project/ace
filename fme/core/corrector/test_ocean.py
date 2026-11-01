@@ -1697,6 +1697,106 @@ def test_additive_profile_closes_with_partial_bottom_cells(wet_volume):
     torch.testing.assert_close(corrected_heat, target, rtol=1e-13, atol=0.0)
 
 
+def _tabulated_config(weights: list[float]) -> OceanCorrectorConfig:
+    return OceanCorrectorConfig(
+        ocean_heat_content_correction=OceanHeatContentBudgetConfig(
+            method="additive_profile",
+            density=_OHC_RHO,
+            specific_heat=_OHC_CP,
+            profile="tabulated",
+            profile_weights=weights,
+        )
+    )
+
+
+_TABULATED_WEIGHTS = [1.0, 0.6, 0.25, 0.0]
+
+
+def test_additive_tabulated_profile_adds_weight_proportional_increments():
+    """Every wet cell of level k gets the same increment, in proportion to
+    profile_weights[k]; a zero weight leaves its level unchanged, and the
+    global budget still closes."""
+    case = _make_ohc_case(net_flux=45.0, gen_offset=-0.2)
+    corrected = _apply(_tabulated_config(_TABULATED_WEIGHTS), case)
+    increments = [
+        (corrected[f"thetao_{k}"] - case.gen_data[f"thetao_{k}"])[0][
+            case.mask[..., k] > 0
+        ]
+        for k in range(case.mask.shape[-1])
+    ]
+    top = increments[0][0]
+    assert top > 0
+    for k, weight in enumerate(_TABULATED_WEIGHTS):
+        torch.testing.assert_close(
+            increments[k], torch.full_like(increments[k], weight * top.item())
+        )
+    dz = case.depth.dz
+    target = _global_mean_heat(
+        case, case.input_data, dz
+    ) + _OHC_TIMESTEP.total_seconds() * _expected_flux(case, 45.0)
+    corrected_heat = _global_mean_heat(case, {**case.gen_data, **corrected}, dz)
+    torch.testing.assert_close(corrected_heat, target, rtol=1e-13, atol=0.0)
+
+
+def test_additive_tabulated_profile_matches_uniform_with_equal_weights():
+    case = _make_ohc_case(net_flux=-30.0, gen_offset=0.3)
+    tabulated = _apply(_tabulated_config([2.0, 2.0, 2.0, 2.0]), case)
+    uniform = _apply(_additive_config("uniform"), case)
+    for name in uniform:
+        torch.testing.assert_close(tabulated[name], uniform[name], equal_nan=True)
+
+
+def test_additive_tabulated_profile_rejects_wrong_number_of_levels():
+    case = _make_ohc_case(net_flux=10.0)
+    with pytest.raises(ValueError, match="profile_weights"):
+        _tabulated_config([1.0, 0.5, 0.2])._build(case.ops, case.depth, _OHC_TIMESTEP)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"profile": "tabulated"}, id="missing_weights"),
+        pytest.param({"profile": "tabulated", "profile_weights": []}, id="empty"),
+        pytest.param(
+            {"profile": "tabulated", "profile_weights": [1.0, -0.1]}, id="negative"
+        ),
+        pytest.param(
+            {"profile": "tabulated", "profile_weights": [0.0, 0.0]}, id="all_zero"
+        ),
+        pytest.param(
+            {"profile": "tabulated", "profile_weights": [1.0, float("nan")]},
+            id="nan",
+        ),
+        pytest.param(
+            {
+                "profile": "tabulated",
+                "profile_weights": [1.0],
+                "e_folding_depth": 100.0,
+            },
+            id="with_e_folding_depth",
+        ),
+        pytest.param(
+            {
+                "profile": "exponential",
+                "e_folding_depth": 100.0,
+                "profile_weights": [1.0],
+            },
+            id="weights_on_exponential",
+        ),
+    ],
+)
+def test_tabulated_profile_config_validation(kwargs):
+    with pytest.raises(ValueError, match="profile_weights|e_folding_depth"):
+        OceanHeatContentBudgetConfig(method="additive_profile", **kwargs)
+
+
+def test_tabulated_profile_weights_rejected_for_scaled_temperature():
+    with pytest.raises(ValueError, match="profile_weights"):
+        OceanHeatContentBudgetConfig(
+            method="scaled_temperature", profile_weights=[1.0, 0.5]
+        )
+
+
 def test_additive_profile_requires_layer_geometry():
     case = _make_ohc_case(net_flux=10.0)
     corrector = _additive_config()._build(case.ops, _VERTICAL_COORD, _OHC_TIMESTEP)

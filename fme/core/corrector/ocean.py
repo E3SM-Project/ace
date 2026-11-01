@@ -1,5 +1,6 @@
 import dataclasses
 import datetime
+import math
 from collections.abc import Callable, Mapping
 from typing import Any, Literal, Protocol
 
@@ -183,9 +184,17 @@ class OceanHeatContentBudgetConfig:
         profile: Vertical profile ``w`` for "additive_profile": "exponential"
             (``exp(-z / e_folding_depth)`` averaged over each wet layer between
             its interfaces) or "uniform" (``w = 1`` on every wet layer, i.e. the
-            same increment everywhere). Must be None for "scaled_temperature".
+            same increment everywhere) or "tabulated" (``w[k] =
+            profile_weights[k]`` on every wet cell of level k). Must be None for
+            "scaled_temperature".
         e_folding_depth: E-folding depth in meters of the "exponential"
             profile. Required for it, and must be None otherwise.
+        profile_weights: Per-level weights of the "tabulated" profile, one per
+            depth level (top first): the relative temperature increment of
+            each level. They must be finite and nonnegative, with at least
+            one positive; only their ratios matter. Required for "tabulated",
+            and must be None otherwise. Their number must equal the number of
+            depth levels, which is checked when the corrector is built.
         temperature_prefix: Name prefix of the potential temperature levels
             (``<prefix>0``, ``<prefix>1``, ...) whose heat content is
             conserved and which are corrected. Must end in "_".
@@ -196,8 +205,9 @@ class OceanHeatContentBudgetConfig:
     density: float = DENSITY_OF_SEA_WATER_CM4
     specific_heat: float = SPECIFIC_HEAT_OF_SEA_WATER_CM4
     wet_volume: Literal["coordinate", "full_cells"] = "coordinate"
-    profile: Literal["exponential", "uniform"] | None = None
+    profile: Literal["exponential", "uniform", "tabulated"] | None = None
     e_folding_depth: float | None = None
+    profile_weights: list[float] | None = None
     temperature_prefix: str = "thetao_"
 
     def __post_init__(self):
@@ -214,10 +224,14 @@ class OceanHeatContentBudgetConfig:
                 f"{self.density} and {self.specific_heat}"
             )
         if self.method == "scaled_temperature":
-            if self.profile is not None or self.e_folding_depth is not None:
+            if (
+                self.profile is not None
+                or self.e_folding_depth is not None
+                or self.profile_weights is not None
+            ):
                 raise ValueError(
-                    "profile and e_folding_depth apply only to the "
-                    "'additive_profile' method"
+                    "profile, e_folding_depth and profile_weights apply only to "
+                    "the 'additive_profile' method"
                 )
         elif self.method == "additive_profile":
             if self.profile is None:
@@ -231,6 +245,24 @@ class OceanHeatContentBudgetConfig:
             elif self.e_folding_depth is not None:
                 raise ValueError(
                     "e_folding_depth applies only to the exponential profile"
+                )
+            if self.profile == "tabulated":
+                weights = self.profile_weights
+                if weights is None or len(weights) == 0:
+                    raise ValueError(
+                        "the tabulated profile requires profile_weights, one per "
+                        "depth level"
+                    )
+                if not all(math.isfinite(w) and w >= 0 for w in weights):
+                    raise ValueError(
+                        "profile_weights must be finite and nonnegative, got "
+                        f"{weights}"
+                    )
+                if not any(w > 0 for w in weights):
+                    raise ValueError("profile_weights must have a positive weight")
+            elif self.profile_weights is not None:
+                raise ValueError(
+                    "profile_weights applies only to the tabulated profile"
                 )
         else:
             raise ValueError(f"unknown ocean heat content method {self.method!r}")
@@ -657,6 +689,9 @@ class OceanCorrectorConfig(CorrectorConfigABC):
                 SurfaceEnergyFluxCorrection(self.surface_energy_flux_correction.method)
             )
         if self.ocean_heat_content_correction is not None:
+            _check_profile_weights_length(
+                self.ocean_heat_content_correction, vertical_coordinate
+            )
             corrections.append(
                 OceanHeatContentCorrection(
                     area_weighted_mean,
@@ -1051,12 +1086,30 @@ def _force_conserve_ocean_salt_content(
     return out
 
 
+def _check_profile_weights_length(
+    config: OceanHeatContentBudgetConfig,
+    vertical_coordinate: HasOceanDepthIntegral | None,
+) -> None:
+    weights = config.profile_weights
+    # only a coordinate with layer geometry can run the additive profile; the
+    # correction itself raises for any other at its first call
+    if weights is None or not isinstance(vertical_coordinate, HasOceanLayerGeometry):
+        return
+    n_levels = vertical_coordinate.idepth.shape[0] - 1
+    if len(weights) != n_levels:
+        raise ValueError(
+            f"profile_weights has {len(weights)} entries but the depth "
+            f"coordinate has {n_levels} levels"
+        )
+
+
 def _vertical_profile(
     idepth: torch.Tensor,
     mask: torch.Tensor,
     dz: torch.Tensor,
-    profile: Literal["exponential", "uniform"],
+    profile: Literal["exponential", "uniform", "tabulated"],
     e_folding_depth: float | None,
+    profile_weights: list[float] | None = None,
 ) -> torch.Tensor:
     """Dimensionless, nonnegative layer profile ``w`` (vertical last).
 
@@ -1069,6 +1122,14 @@ def _vertical_profile(
     wet = mask > 0
     if profile == "uniform":
         return wet.to(dz.dtype)
+    if profile == "tabulated":
+        if profile_weights is None or len(profile_weights) != mask.shape[-1]:
+            raise ValueError(
+                "the tabulated profile requires one profile_weights entry per "
+                f"depth level ({mask.shape[-1]})"
+            )
+        weights = torch.tensor(profile_weights, dtype=dz.dtype, device=dz.device)
+        return torch.where(wet, weights, torch.zeros_like(dz))
     if e_folding_depth is None:
         raise ValueError("the exponential profile requires an e_folding_depth")
     z_top = idepth[:-1].to(dz.dtype)
@@ -1135,7 +1196,14 @@ def _additive_profile_ocean_heat_content_correction(
         * timestep_seconds
         - global_gen_heat
     )  # J/m**2
-    w = _vertical_profile(idepth, mask, dz, config.profile, config.e_folding_depth)
+    w = _vertical_profile(
+        idepth,
+        mask,
+        dz,
+        config.profile,
+        config.e_folding_depth,
+        config.profile_weights,
+    )
     w = w.to(dtype=gen_temperature.dtype, device=gen_temperature.device)
     profile_heat_capacity = global_mean(
         _column_heat_content(w, column_integral, rho, cp)
