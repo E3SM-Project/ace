@@ -43,10 +43,15 @@ class EnergyBudgetConfig:
             to the energy flux into the atmosphere when conserving total energy.
             This can be useful for correcting errors in energy budget in target data.
             The same additional heating is imposed at all time steps and grid cells.
+        surface_upward_sw_from_net: If True, compute the upward surface shortwave
+            flux in the energy budget as downward minus net surface shortwave, for
+            models that predict the net flux (E3SM's ``FSNS``) rather than the
+            upward one. Defaults to False, which requires the upward flux.
     """
 
     method: Literal["constant_temperature"]
     constant_unaccounted_heating: float = 0.0
+    surface_upward_sw_from_net: bool = False
 
 
 @dataclasses.dataclass
@@ -187,6 +192,7 @@ class TotalEnergyBudgetCorrection:
     timestep_seconds: float
     method: Literal["constant_temperature"]
     unaccounted_heating: float
+    surface_upward_sw_from_net: bool = False
 
     def __call__(
         self,
@@ -214,6 +220,7 @@ class TotalEnergyBudgetCorrection:
             timestep_seconds=self.timestep_seconds,
             method=self.method,
             unaccounted_heating=self.unaccounted_heating,
+            surface_upward_sw_from_net=self.surface_upward_sw_from_net,
         )
         return corrected, corrector_state
 
@@ -396,6 +403,7 @@ class AtmosphereCorrectorConfig(CorrectorConfigABC):
                     timestep_seconds,
                     self.total_energy_budget_correction.method,
                     self.total_energy_budget_correction.constant_unaccounted_heating,
+                    self.total_energy_budget_correction.surface_upward_sw_from_net,
                 )
             )
         return AtmosphereCorrector(corrections)
@@ -621,6 +629,7 @@ def _force_conserve_total_energy(
     timestep_seconds: float,
     method: Literal["constant_temperature"] = "constant_temperature",
     unaccounted_heating: float = 0.0,
+    surface_upward_sw_from_net: bool = False,
 ) -> TensorDict:
     """Apply a correction to the generated data to conserve total energy.
 
@@ -639,6 +648,10 @@ def _force_conserve_total_energy(
     atmosphere_data = dict(gen_data)
     for name, tensor in required_forcing.items():
         atmosphere_data[name] = tensor
+    if surface_upward_sw_from_net:
+        atmosphere_data["FSUS"] = (
+            AtmosphereData(gen_data).sfc_down_sw_radiative_flux - gen_data["FSNS"]
+        )
     gen = AtmosphereData(atmosphere_data, vertical_coordinate)
 
     gen_energy_path = gen.total_energy_ace2_path

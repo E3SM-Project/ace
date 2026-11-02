@@ -551,6 +551,42 @@ def test__force_conserve_total_energy(negative_pressure: bool):
         sum(tensor.sum() for tensor in corrected_gen_data.values()).backward()
 
 
+def test_energy_correction_can_derive_upward_shortwave_from_net():
+    """Models predicting net (not upward) surface shortwave, such as E3SM's FSNS,
+    can only conserve energy through the opt-in derivation of the upward flux."""
+    torch.manual_seed(0)
+    tensor_shape = (1, 5, 5)
+    input_data, gen_data, forcing_data, vertical_coord = _get_corrector_test_input(
+        tensor_shape
+    )
+    ops = LatLonOperations(
+        0.5 + torch.rand(size=(tensor_shape[-2], 1)).broadcast_to(size=tensor_shape)
+    )
+    timestep = datetime.timedelta(seconds=3600)
+    net_gen_data = dict(gen_data)
+    net_gen_data["FSNS"] = net_gen_data["DSWRFsfc"] - net_gen_data.pop("USWRFsfc")
+
+    def _corrected(data, config):
+        corrector = AtmosphereCorrectorConfig(
+            total_energy_budget_correction=config
+        )._build(ops, vertical_coord, timestep)
+        return corrector(input_data, data, forcing_data, None).corrected
+
+    with pytest.raises(KeyError):
+        _corrected(net_gen_data, EnergyBudgetConfig("constant_temperature"))
+
+    derived = _corrected(
+        net_gen_data,
+        EnergyBudgetConfig("constant_temperature", surface_upward_sw_from_net=True),
+    )
+    reference = _corrected(gen_data, EnergyBudgetConfig("constant_temperature"))
+    for name in ["air_temperature_0", "air_temperature_1"]:
+        torch.testing.assert_close(derived[name], reference[name])
+    # the derived flux must not leak into the corrected state
+    assert "FSUS" not in derived
+    assert "USWRFsfc" not in derived
+
+
 def test__force_conserve_energy_doesnt_clobber():
     tensor_shape = (5, 5)
 

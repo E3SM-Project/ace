@@ -173,6 +173,10 @@ class AtmosphereData:
         self._set("surface_pressure", value)
 
     @property
+    def sfc_down_sw_radiative_flux(self) -> torch.Tensor:
+        return self._get("sfc_down_sw_radiative_flux")
+
+    @property
     def toa_down_sw_radiative_flux(self) -> torch.Tensor:
         return self._get("toa_down_sw_radiative_flux")
 
