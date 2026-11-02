@@ -2,6 +2,7 @@ import contextlib
 import dataclasses
 import datetime
 import logging
+import math
 import pathlib
 from collections.abc import Generator, Iterable
 from typing import Any, Literal
@@ -318,6 +319,20 @@ class CoupledStepperConfig:
             "SHFLX": -1}}`` (the atmosphere's cell-mean fluxes). Each name must
             be an ocean input-only next-step forcing and not an atmosphere
             output. These forcings are never read from the ocean data.
+        ocean_forcings_from_atmosphere_offsets: (Optional) A constant added to
+            some of ``ocean_forcings_from_atmosphere``, as a mapping from the
+            ocean forcing name to the offset, in the forcing's units (W/m**2
+            per unit ocean area for a heat flux, positive into the ocean). Each
+            name must be one of ``ocean_forcings_from_atmosphere``. Default
+            none. It closes a definitional gap between the atmosphere's fluxes
+            and the flux the ocean was trained on: e.g. the atmosphere's
+            cell-mean FSNS + FLDS - FLUS - LHFLX - SHFLX has no counterpart of
+            the target ocean's sea-ice heat flux and snow and ice-runoff melt
+            terms, so on E3SM truth it exceeds the MPAS net flux into the
+            ocean by about 0.5 W/m**2. Fit it on the training years as the
+            mean of (target flux - combination), both computed from the target
+            model's own output, divided by the mean sea surface fraction when
+            the ocean's corrector weights the flux by it.
 
     The ocean's corrector forcings (``corrector_forcing_names``, e.g. the flux
     an ocean heat content corrector closes its budget with) must come from the
@@ -332,6 +347,9 @@ class CoupledStepperConfig:
     sst_name: str = "sst"
     ocean_fraction_prediction: CoupledOceanFractionConfig | None = None
     ocean_forcings_from_atmosphere: dict[str, dict[str, float]] = dataclasses.field(
+        default_factory=dict
+    )
+    ocean_forcings_from_atmosphere_offsets: dict[str, float] = dataclasses.field(
         default_factory=dict
     )
 
@@ -473,6 +491,19 @@ class CoupledStepperConfig:
                     f"ocean_forcings_from_atmosphere name '{name}' combines "
                     f"{missing}, which the atmosphere does not output. "
                     f"Atmosphere output names: {sorted(atmosphere_outputs)}."
+                )
+
+        for name, offset in self.ocean_forcings_from_atmosphere_offsets.items():
+            if name not in self.ocean_forcings_from_atmosphere:
+                raise ValueError(
+                    f"ocean_forcings_from_atmosphere_offsets name '{name}' is not "
+                    "one of ocean_forcings_from_atmosphere: "
+                    f"{sorted(self.ocean_forcings_from_atmosphere)}."
+                )
+            if not math.isfinite(offset):
+                raise ValueError(
+                    f"ocean_forcings_from_atmosphere_offsets['{name}'] must be "
+                    f"finite, got {offset}."
                 )
 
     def _validate_ocean_corrector_forcings(self) -> None:
@@ -1370,7 +1401,10 @@ class CoupledStepper:
                 coefficient * atmos_gen[term] for term, coefficient in terms.items()
             )
             assert isinstance(combined, torch.Tensor)  # terms is not empty
-            forcings_from_atmosphere[name] = combined.mean(time_dim, keepdim=True)
+            offset = self._config.ocean_forcings_from_atmosphere_offsets.get(name, 0.0)
+            forcings_from_atmosphere[name] = (
+                combined.mean(time_dim, keepdim=True) + offset
+            )
         # append or prepend nans depending on whether or not the forcing is a
         # "next step" forcing
         forcings_from_atmosphere = {

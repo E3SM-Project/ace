@@ -127,6 +127,8 @@ class StandaloneComponentCheckpointsConfig:
             Stepper (e.g. prescribed_prognostic_names for inference).
         ocean_forcings_from_atmosphere: Ocean forcings built from the
             atmosphere's outputs (see CoupledStepperConfig).
+        ocean_forcings_from_atmosphere_offsets: Constants added to those
+            forcings (see CoupledStepperConfig).
 
     """
 
@@ -137,6 +139,9 @@ class StandaloneComponentCheckpointsConfig:
     ocean_stepper_override: StepperOverrideConfig | None = None
     atmosphere_stepper_override: StepperOverrideConfig | None = None
     ocean_forcings_from_atmosphere: dict[str, dict[str, float]] = dataclasses.field(
+        default_factory=dict
+    )
+    ocean_forcings_from_atmosphere_offsets: dict[str, float] = dataclasses.field(
         default_factory=dict
     )
 
@@ -157,6 +162,9 @@ class StandaloneComponentCheckpointsConfig:
             sst_name=self.sst_name,
             ocean_fraction_prediction=self.ocean_fraction_prediction,
             ocean_forcings_from_atmosphere=dict(self.ocean_forcings_from_atmosphere),
+            ocean_forcings_from_atmosphere_offsets=dict(
+                self.ocean_forcings_from_atmosphere_offsets
+            ),
         )
 
     def load_stepper(self, use_ema_if_available: bool = False) -> CoupledStepper:

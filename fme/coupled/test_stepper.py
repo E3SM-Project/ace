@@ -3175,3 +3175,90 @@ def test_predict_paired_without_the_flux_in_ocean_data():
     )
     paired, _ = coupler.predict_paired(ic, data)
     assert torch.isfinite(paired.ocean_data.prediction["sst"]).all()
+
+
+def _get_ocean_forcings_with(config: CoupledStepperConfig):
+    vertical_coord = Mock(spec=CoupledVerticalCoordinate)
+    vertical_coord.atmosphere = NullVerticalCoordinate()
+    vertical_coord.ocean = NullVerticalCoordinate()
+    coupler = config.get_stepper(
+        CoupledDatasetInfoBuilder(vcoord=vertical_coord).dataset_info
+    )
+    device = fme.get_device()
+    ocean_data = {"sst": torch.rand(1, 2, N_LAT, N_LON, device=device)}
+    atmos_gen = {
+        name: torch.rand(1, 3, N_LAT, N_LON, device=device)
+        for name in ("TAUX", "FSNS", "LHFLX", "surface_temperature")
+    }
+    return coupler._get_ocean_forcings(ocean_data, atmos_gen, {}), atmos_gen
+
+
+def test_ocean_forcings_from_atmosphere_offsets_default_to_none():
+    """Configs and checkpoints without offsets build the forcing unchanged."""
+    config = _net_flux_config()
+    assert config.ocean_forcings_from_atmosphere_offsets == {}
+    forcings, atmos_gen = _get_ocean_forcings_with(config)
+    torch.testing.assert_close(
+        forcings["hfds"][:, 1], (atmos_gen["FSNS"] - atmos_gen["LHFLX"]).mean(dim=1)
+    )
+
+
+def test__get_ocean_forcings_adds_the_offset():
+    """The offset is a constant added to the window-mean combination, e.g. the
+    sea-ice and melt terms of the target ocean's net flux that the atmosphere's
+    cell-mean surface fluxes do not contain."""
+    config = dataclasses.replace(
+        _net_flux_config(), ocean_forcings_from_atmosphere_offsets={"hfds": -0.75}
+    )
+    forcings, atmos_gen = _get_ocean_forcings_with(config)
+    torch.testing.assert_close(
+        forcings["hfds"][:, 1],
+        (atmos_gen["FSNS"] - atmos_gen["LHFLX"]).mean(dim=1) - 0.75,
+    )
+    assert torch.all(forcings["hfds"][:, 0].isnan())
+    # the other atmosphere-to-ocean forcings are unchanged
+    torch.testing.assert_close(forcings["TAUX"][:, 1], atmos_gen["TAUX"].mean(dim=1))
+
+
+@pytest.mark.parametrize(
+    "offsets, match",
+    [
+        # only forcings the coupler builds can be offset
+        ({"TAUX": 1.0}, "TAUX"),
+        ({"sst": 1.0}, "sst"),
+        ({"hfds": float("nan")}, "finite"),
+        ({"hfds": float("inf")}, "finite"),
+    ],
+)
+def test_ocean_forcings_from_atmosphere_offsets_validation(offsets, match):
+    with pytest.raises(ValueError, match=match):
+        dataclasses.replace(
+            _net_flux_config(), ocean_forcings_from_atmosphere_offsets=offsets
+        )
+
+
+def test_standalone_checkpoints_pass_the_offsets(monkeypatch):
+    from fme.coupled.inference import evaluator
+
+    config = _net_flux_config()
+    components = {
+        "ocean.pt": config.ocean.stepper,
+        "atmos.pt": config.atmosphere.stepper,
+    }
+    monkeypatch.setattr(
+        evaluator,
+        "load_single_stepper_config",
+        lambda path, override: components[path],
+    )
+    standalone = evaluator.StandaloneComponentCheckpointsConfig(
+        ocean=evaluator.StandaloneComponentConfig(
+            timedelta=config.ocean.timedelta, path="ocean.pt"
+        ),
+        atmosphere=evaluator.StandaloneComponentConfig(
+            timedelta=config.atmosphere.timedelta, path="atmos.pt"
+        ),
+        ocean_forcings_from_atmosphere=_NET_FLUX,
+        ocean_forcings_from_atmosphere_offsets={"hfds": -0.75},
+    )
+    loaded = standalone.load_stepper_config()
+    assert loaded.ocean_forcings_from_atmosphere_offsets == {"hfds": -0.75}
