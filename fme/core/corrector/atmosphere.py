@@ -1,5 +1,6 @@
 import dataclasses
 import datetime
+import math
 from collections.abc import Callable, Mapping
 from typing import Any, Literal, Protocol
 
@@ -32,6 +33,59 @@ class AreaWeightedMean(Protocol):
 
 
 @dataclasses.dataclass
+class CO2HeatingConfig:
+    """Column heating that depends on the logarithm of a CO2 forcing.
+
+    Adds ``H_co2 = forcing_per_ln_co2 * ln(C / reference_co2)`` in W/m**2 to
+    the unaccounted heating of the total energy budget correction, where ``C``
+    is the area-weighted global mean of the forcing ``name``. This lets a model
+    that does not take CO2 as a network input feel it through its energy
+    budget. ``H_co2`` is zero at ``C = reference_co2`` and changes by
+    ``forcing_per_ln_co2 * ln(2)`` per doubling.
+
+    ``C`` is read from the corrector's forcing data, which holds the forcings at
+    the step's output time (the end of the step), the same time as the
+    ``DSWRFtoa`` the budget uses. ``name`` must be an input of the step, e.g.
+    one of its ``corrector_forcing_names``, so it is loaded without being a
+    network input.
+
+    Parameters:
+        reference_co2: The concentration ``C_ref`` at which the heating is zero,
+            in the units of the forcing ``name``. Must be positive.
+        forcing_per_ln_co2: The heating per unit of ``ln(C / C_ref)`` in W/m**2.
+            The default 5.35 is the simplified CO2 radiative forcing
+            coefficient of Myhre et al. (1998).
+        name: The name of the CO2 forcing variable.
+    """
+
+    reference_co2: float
+    forcing_per_ln_co2: float = 5.35
+    name: str = "global_mean_co2"
+
+    def __post_init__(self):
+        if not (math.isfinite(self.reference_co2) and self.reference_co2 > 0):
+            raise ValueError(
+                f"reference_co2 must be positive and finite, got {self.reference_co2}"
+            )
+        if not math.isfinite(self.forcing_per_ln_co2):
+            raise ValueError(
+                f"forcing_per_ln_co2 must be finite, got {self.forcing_per_ln_co2}"
+            )
+
+    def heating(
+        self, forcing_data: TensorMapping, area_weighted_mean: AreaWeightedMean
+    ) -> torch.Tensor:
+        """The CO2 heating in W/m**2, with singleton horizontal dimensions."""
+        if self.name not in forcing_data:
+            raise ValueError(
+                f"CO2 heating needs the forcing '{self.name}' in the corrector's "
+                "forcing data; add it to the step's corrector_forcing_names."
+            )
+        co2 = area_weighted_mean(forcing_data[self.name], keepdim=True)
+        return self.forcing_per_ln_co2 * torch.log(co2 / self.reference_co2)
+
+
+@dataclasses.dataclass
 class EnergyBudgetConfig:
     """Configuration for total energy budget correction.
 
@@ -47,11 +101,15 @@ class EnergyBudgetConfig:
             flux in the energy budget as downward minus net surface shortwave, for
             models that predict the net flux (E3SM's ``FSNS``) rather than the
             upward one. Defaults to False, which requires the upward flux.
+        co2_heating: If given, add a heating that depends on the logarithm of
+            a CO2 forcing to ``constant_unaccounted_heating`` (see
+            ``CO2HeatingConfig``). Defaults to None (no CO2 heating).
     """
 
     method: Literal["constant_temperature"]
     constant_unaccounted_heating: float = 0.0
     surface_upward_sw_from_net: bool = False
+    co2_heating: CO2HeatingConfig | None = None
 
 
 @dataclasses.dataclass
@@ -193,6 +251,7 @@ class TotalEnergyBudgetCorrection:
     method: Literal["constant_temperature"]
     unaccounted_heating: float
     surface_upward_sw_from_net: bool = False
+    co2_heating: CO2HeatingConfig | None = None
 
     def __call__(
         self,
@@ -211,6 +270,11 @@ class TotalEnergyBudgetCorrection:
                 "Energy budget correction is turned on, but no vertical coordinate"
                 " is available."
             )
+        unaccounted_heating: float | torch.Tensor = self.unaccounted_heating
+        if self.co2_heating is not None:
+            unaccounted_heating = unaccounted_heating + self.co2_heating.heating(
+                forcing_data, self.area_weighted_mean
+            )
         corrected = _force_conserve_total_energy(
             input_data=input_data,
             gen_data=gen_data,
@@ -219,7 +283,7 @@ class TotalEnergyBudgetCorrection:
             vertical_coordinate=self.vertical_coordinate,
             timestep_seconds=self.timestep_seconds,
             method=self.method,
-            unaccounted_heating=self.unaccounted_heating,
+            unaccounted_heating=unaccounted_heating,
             surface_upward_sw_from_net=self.surface_upward_sw_from_net,
         )
         return corrected, corrector_state
@@ -404,6 +468,7 @@ class AtmosphereCorrectorConfig(CorrectorConfigABC):
                     self.total_energy_budget_correction.method,
                     self.total_energy_budget_correction.constant_unaccounted_heating,
                     self.total_energy_budget_correction.surface_upward_sw_from_net,
+                    self.total_energy_budget_correction.co2_heating,
                 )
             )
         return AtmosphereCorrector(corrections)
@@ -628,12 +693,14 @@ def _force_conserve_total_energy(
     vertical_coordinate: HasAtmosphereVerticalIntegral,
     timestep_seconds: float,
     method: Literal["constant_temperature"] = "constant_temperature",
-    unaccounted_heating: float = 0.0,
+    unaccounted_heating: float | torch.Tensor = 0.0,
     surface_upward_sw_from_net: bool = False,
 ) -> TensorDict:
     """Apply a correction to the generated data to conserve total energy.
 
-    This function also inserts the unaccounted heating into the generated data.
+    The unaccounted heating in W/m**2 is added to the global-mean energy flux
+    into the atmosphere; a tensor must broadcast against the global means,
+    which keep singleton horizontal dimensions.
     """
     if method != "constant_temperature":
         raise NotImplementedError(

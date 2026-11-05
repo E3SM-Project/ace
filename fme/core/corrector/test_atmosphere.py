@@ -15,6 +15,7 @@ from fme.core.typing_ import TensorMapping
 
 from .atmosphere import (
     AtmosphereCorrectorConfig,
+    CO2HeatingConfig,
     EnergyBudgetConfig,
     _adjust_gen_dry_air_to_target,
     _clip_frozen_precipitation,
@@ -843,3 +844,162 @@ def test_atmosphere_corrector_empty_delta_when_nothing_modified():
     assert set(result.modified_names) == set()
     for name in gen_data:
         torch.testing.assert_close(result.corrected[name], gen_data[name])
+
+
+CO2_REF = 3.6e-4
+
+
+def _co2_heating_case(co2: list[float], tensor_shape=(5, 5)):
+    """Corrector inputs in double precision with one global-mean CO2 value per
+    sample, plus the vertical coordinate and gridded operations.
+
+    Each sample's CO2 field varies in space but has the given area-weighted
+    global mean.
+    """
+    torch.manual_seed(0)
+    shape = (len(co2), *tensor_shape)
+    input_data, gen_data, forcing_data, vertical_coord = _get_corrector_test_input(
+        shape
+    )
+    input_data, gen_data, forcing_data = (
+        {k: v.double() for k, v in d.items()}
+        for d in (input_data, gen_data, forcing_data)
+    )
+    vertical_coord = HybridSigmaPressureCoordinate(
+        ak=vertical_coord.ak.double(), bk=vertical_coord.bk.double()
+    )
+    ops = LatLonOperations(
+        (0.5 + torch.rand(size=(tensor_shape[-2], 1)))
+        .broadcast_to(size=tensor_shape)
+        .double()
+    )
+    pattern = 1.0 + 0.2 * torch.rand(size=shape, dtype=torch.float64)
+    pattern = pattern / ops.area_weighted_mean(pattern, keepdim=True)
+    forcing_data["global_mean_co2"] = (
+        torch.tensor(co2, dtype=torch.float64)[:, None, None] * pattern
+    )
+    return input_data, gen_data, forcing_data, vertical_coord, ops
+
+
+def _implied_unaccounted_heating(co2: list[float], config: EnergyBudgetConfig):
+    """Per-sample global-mean heating in W/m**2 that the corrected state holds
+    beyond the predicted energy flux into the atmosphere."""
+    input_data, gen_data, forcing_data, vertical_coord, ops = _co2_heating_case(co2)
+    corrector = AtmosphereCorrectorConfig(total_energy_budget_correction=config)._build(
+        ops, vertical_coord, TIMESTEP
+    )
+    corrected = corrector(input_data, gen_data, forcing_data, None).corrected
+    gen = AtmosphereData(gen_data | corrected | forcing_data, vertical_coord)
+    input = AtmosphereData(input_data, vertical_coord)
+    energy_tendency = (
+        ops.area_weighted_mean(gen.total_energy_ace2_path)
+        - ops.area_weighted_mean(input.total_energy_ace2_path)
+    ) / TIMESTEP.total_seconds()
+    return energy_tendency - ops.area_weighted_mean(gen.net_energy_flux_into_atmosphere)
+
+
+def test_co2_heating_is_the_constant_heating_at_the_reference():
+    co2_heating = CO2HeatingConfig(reference_co2=CO2_REF)
+    with_co2 = _implied_unaccounted_heating(
+        [CO2_REF, CO2_REF],
+        EnergyBudgetConfig("constant_temperature", 2.0, co2_heating=co2_heating),
+    )
+    without = _implied_unaccounted_heating(
+        [CO2_REF, CO2_REF], EnergyBudgetConfig("constant_temperature", 2.0)
+    )
+    torch.testing.assert_close(with_co2, without)
+    torch.testing.assert_close(
+        with_co2, torch.full_like(with_co2, 2.0), atol=1e-6, rtol=0
+    )
+
+
+@pytest.mark.parametrize("forcing_per_ln_co2", [5.35, 10.7, -3.0])
+def test_co2_heating_adds_b_ln_ratio_to_the_column_energy_change(
+    forcing_per_ln_co2: float,
+):
+    co2 = [CO2_REF, 2 * CO2_REF, 0.5 * CO2_REF, 1.2 * CO2_REF]
+    config = EnergyBudgetConfig(
+        "constant_temperature",
+        constant_unaccounted_heating=1.5,
+        co2_heating=CO2HeatingConfig(
+            reference_co2=CO2_REF, forcing_per_ln_co2=forcing_per_ln_co2
+        ),
+    )
+    heating = _implied_unaccounted_heating(co2, config)
+    expected = 1.5 + forcing_per_ln_co2 * torch.log(
+        torch.tensor(co2, dtype=torch.float64) / CO2_REF
+    )
+    torch.testing.assert_close(heating, expected, atol=1e-6, rtol=0)
+    # doubling adds b ln 2
+    torch.testing.assert_close(
+        heating[1] - heating[0],
+        torch.tensor(forcing_per_ln_co2 * np.log(2.0), dtype=torch.float64),
+        atol=1e-6,
+        rtol=0,
+    )
+
+
+def test_co2_heating_keeps_the_temperature_correction_uniform():
+    input_data, gen_data, forcing_data, vertical_coord, ops = _co2_heating_case(
+        [2 * CO2_REF]
+    )
+    config = EnergyBudgetConfig(
+        "constant_temperature", co2_heating=CO2HeatingConfig(reference_co2=CO2_REF)
+    )
+    corrector = AtmosphereCorrectorConfig(total_energy_budget_correction=config)._build(
+        ops, vertical_coord, TIMESTEP
+    )
+    corrected = corrector(input_data, gen_data, forcing_data, None).corrected
+    deltas = [
+        corrected[name] - gen_data[name]
+        for name in ["air_temperature_0", "air_temperature_1"]
+    ]
+    for delta in deltas:
+        torch.testing.assert_close(delta, torch.full_like(delta, deltas[0][0, 0, 0]))
+    assert "global_mean_co2" not in corrected
+
+
+def test_co2_heating_requires_the_forcing():
+    input_data, gen_data, forcing_data, vertical_coord, ops = _co2_heating_case(
+        [CO2_REF]
+    )
+    del forcing_data["global_mean_co2"]
+    config = EnergyBudgetConfig(
+        "constant_temperature", co2_heating=CO2HeatingConfig(reference_co2=CO2_REF)
+    )
+    corrector = AtmosphereCorrectorConfig(total_energy_budget_correction=config)._build(
+        ops, vertical_coord, TIMESTEP
+    )
+    with pytest.raises(ValueError, match="corrector_forcing_names"):
+        corrector(input_data, gen_data, forcing_data, None)
+
+
+@pytest.mark.parametrize("reference_co2", [0.0, -1.0, float("nan"), float("inf")])
+def test_co2_heating_rejects_a_non_positive_reference(reference_co2: float):
+    with pytest.raises(ValueError, match="reference_co2"):
+        CO2HeatingConfig(reference_co2=reference_co2)
+
+
+def test_energy_budget_config_without_co2_heating_loads_unchanged():
+    """Configs written before co2_heating existed (e.g. in checkpoints) load
+    with the CO2 heating off."""
+    data = {
+        "method": "constant_temperature",
+        "constant_unaccounted_heating": 1.0,
+        "surface_upward_sw_from_net": True,
+    }
+    config = dacite.from_dict(
+        EnergyBudgetConfig, data, config=dacite.Config(strict=True)
+    )
+    assert config.co2_heating is None
+    round_trip = dacite.from_dict(
+        EnergyBudgetConfig,
+        dataclasses.asdict(
+            EnergyBudgetConfig(
+                "constant_temperature",
+                co2_heating=CO2HeatingConfig(reference_co2=CO2_REF),
+            )
+        ),
+        config=dacite.Config(strict=True),
+    )
+    assert round_trip.co2_heating == CO2HeatingConfig(reference_co2=CO2_REF)
