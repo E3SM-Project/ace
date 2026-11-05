@@ -214,6 +214,9 @@ class MultiCallStepConfig(StepConfigABC):
     def replace_corrector(self, corrector: CorrectorSelector) -> None:
         self.wrapped_step.replace_corrector(corrector)
 
+    def replace_corrector_forcing_names(self, names: list[str]) -> None:
+        self.wrapped_step.replace_corrector_forcing_names(names)
+
     def replace_multi_call(self, multi_call: MultiCallConfig | None):
         self.config = multi_call
 

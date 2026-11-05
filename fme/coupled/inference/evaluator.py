@@ -48,11 +48,13 @@ def _validate_coupled_component_override(
 
     ``CoupledStepperConfig`` caches cross-component forcing-name sets and
     validates component compatibility at construction. An ``ocean``,
-    ``multi_call`` or ``derived_forcings`` override applied afterward would leave
-    those caches stale, so reject them rather than silently use stale values.
-    ``prescribed_prognostic_names`` is recomputed on demand, and a
-    ``corrector`` config feeds no input, output or forcing names, so neither
-    invalidates the caches.
+    ``multi_call``, ``derived_forcings`` or ``corrector_forcing_names``
+    override applied afterward would leave those caches stale, so reject them
+    rather than silently use stale values. ``prescribed_prognostic_names`` is
+    recomputed on demand, and a ``corrector`` config feeds no input, output or
+    forcing names, so neither invalidates the caches. Standalone component
+    checkpoints apply their overrides before the coupled config is built, so
+    they accept ``corrector_forcing_names``.
     """
     if override is None:
         return
@@ -62,13 +64,15 @@ def _validate_coupled_component_override(
             ("ocean", override.ocean),
             ("multi_call", override.multi_call),
             ("derived_forcings", override.derived_forcings),
+            ("corrector_forcing_names", override.corrector_forcing_names),
         )
         if value != "keep"
     ]
     if unsupported:
         raise ValueError(
             "Coupled inference overrides only support "
-            "prescribed_prognostic_names and corrector, "
+            "prescribed_prognostic_names and corrector (standalone component "
+            "checkpoints also accept corrector_forcing_names), "
             f"but got unsupported override(s): {sorted(unsupported)}."
         )
 

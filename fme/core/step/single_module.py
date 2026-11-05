@@ -188,16 +188,7 @@ class SingleModuleStepConfig(StepConfigABC):
                     f"prescribed_prognostic_name '{name}' must be in out_names: "
                     f"{self.out_names}"
                 )
-        for name in self.corrector_forcing_names:
-            if name in self.in_names:
-                raise ValueError(
-                    f"corrector_forcing_name '{name}' is in in_names, so it would "
-                    "also be a network input"
-                )
-            if name in self.out_names:
-                raise ValueError(
-                    f"corrector_forcing_name is an output variable: '{name}'"
-                )
+        self._validate_corrector_forcing_names(self.corrector_forcing_names)
         for name in self.next_step_forcing_names:
             if name not in self.in_names and name not in self.corrector_forcing_names:
                 raise ValueError(
@@ -345,6 +336,32 @@ class SingleModuleStepConfig(StepConfigABC):
 
     def replace_corrector(self, corrector: CorrectorSelector) -> None:
         self.corrector = corrector
+
+    def _validate_corrector_forcing_names(self, names: list[str]) -> None:
+        for name in names:
+            if name in self.in_names:
+                raise ValueError(
+                    f"corrector_forcing_name '{name}' is in in_names, so it would "
+                    "also be a network input"
+                )
+            if name in self.out_names:
+                raise ValueError(
+                    f"corrector_forcing_name is an output variable: '{name}'"
+                )
+
+    def replace_corrector_forcing_names(self, names: list[str]) -> None:
+        """Replace the corrector-only forcings (e.g. when loading from a
+        checkpoint trained without them). Next-step forcings that are only
+        corrector forcings must stay in the new names.
+        """
+        self._validate_corrector_forcing_names(names)
+        for name in self.next_step_forcing_names:
+            if name not in self.in_names and name not in names:
+                raise ValueError(
+                    f"next_step_forcing_name '{name}' is a corrector forcing, so it "
+                    f"must stay in corrector_forcing_names: {names}"
+                )
+        self.corrector_forcing_names = list(names)
 
     def get_step(
         self,

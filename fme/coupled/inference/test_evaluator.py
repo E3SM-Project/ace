@@ -391,6 +391,7 @@ def test_evaluator_n_coupled_steps_divisible_by_coupled_steps_in_memory():
     [
         StepperOverrideConfig(ocean=None),
         StepperOverrideConfig(derived_forcings=DerivedForcingsConfig()),
+        StepperOverrideConfig(corrector_forcing_names=["exog"]),
     ],
 )
 def test_apply_coupled_overrides_rejects_non_prescribed_override(override):
@@ -543,6 +544,81 @@ def test_evaluator_inference(
         expected_derived_names=expected_derived_names,
         mock_data=mock_data,
     )
+
+
+@pytest.mark.medium_duration
+def test_standalone_atmosphere_override_adds_a_corrector_forcing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An atmosphere checkpoint trained without a forcing gains it as a
+    corrector-only forcing through the standalone checkpoints'
+    atmosphere_stepper_override: the coupled run loads it from the atmosphere
+    data and hands it to the atmosphere corrector."""
+    ocean_in_names = ["o_prog", "sst", "mask_0", "a_diag", "thetao_0"]
+    ocean_out_names = ["o_prog", "sst", "o_diag", "thetao_0"]
+    atmos_in_names = ["a_prog", "surface_temperature", "ocean_fraction"]
+    atmos_out_names = ["a_prog", "surface_temperature", "a_diag"]
+    n_coupled_steps = 2
+    dataset_info, mock_data = _create_dataset_info_for_stepper(
+        ocean_in_names=ocean_in_names,
+        ocean_out_names=ocean_out_names,
+        # the forcing is in the atmosphere data on disk
+        atmos_in_names=atmos_in_names + ["a_co2"],
+        atmos_out_names=atmos_out_names,
+        n_coupled_steps=n_coupled_steps,
+        n_initial_conditions=1,
+        data_dir=tmp_path / "stepper_data",
+    )
+    standalone = save_coupled_stepper(
+        tmp_path,
+        ocean_in_names=ocean_in_names,
+        ocean_out_names=ocean_out_names,
+        atmos_in_names=atmos_in_names,
+        atmos_out_names=atmos_out_names,
+        dataset_info=dataset_info,
+        save_standalone_component_checkpoints=True,
+        ocean_timedelta=mock_data.ocean.timedelta,
+        atmosphere_timedelta=mock_data.atmosphere.timedelta,
+    )
+    assert isinstance(standalone, StandaloneComponentCheckpointsConfig)
+    assert (
+        "a_co2" not in standalone.load_stepper_config().atmosphere_forcing_window_names
+    )
+    standalone = dataclasses.replace(
+        standalone,
+        atmosphere_stepper_override=StepperOverrideConfig(
+            corrector_forcing_names=["a_co2"]
+        ),
+    )
+    config = standalone.load_stepper_config()
+    assert "a_co2" in config.atmosphere_forcing_window_names
+    assert "a_co2" not in config.ocean_forcing_window_names
+    assert "a_co2" not in config.atmosphere.stepper.output_names
+
+    from fme.core.corrector.atmosphere import AtmosphereCorrector
+
+    seen: list[set[str]] = []
+    original_call = AtmosphereCorrector.__call__
+
+    def spy(self, input_data, gen_data, forcing_data, corrector_state):
+        seen.append(set(forcing_data))
+        return original_call(self, input_data, gen_data, forcing_data, corrector_state)
+
+    monkeypatch.setattr(AtmosphereCorrector, "__call__", spy)
+    inference_helper(
+        tmp_path=tmp_path,
+        ocean_in_names=ocean_in_names,
+        ocean_out_names=ocean_out_names,
+        atmos_in_names=atmos_in_names,
+        atmos_out_names=atmos_out_names,
+        n_coupled_steps=n_coupled_steps,
+        coupled_steps_in_memory=1,
+        n_initial_conditions=1,
+        checkpoint_path=standalone,
+        mock_data=mock_data,
+    )
+    assert len(seen) > 0
+    assert all("a_co2" in names for names in seen)
 
 
 def test_inference_backwards_compatibility(tmp_path: pathlib.Path):

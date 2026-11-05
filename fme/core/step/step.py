@@ -139,6 +139,15 @@ class StepConfigABC(abc.ABC):
     def replace_corrector(self, corrector: CorrectorSelector) -> None:
         """Replace this step's corrector configuration wholesale, in place."""
 
+    def replace_corrector_forcing_names(self, names: list[str]) -> None:
+        """Replace the names of the corrector-only forcings, in place.
+
+        Not abstract: only step types with corrector-only forcings support it.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support corrector_forcing_names"
+        )
+
     @property
     @abc.abstractmethod
     def allow_missing_variables(self) -> bool:
@@ -270,6 +279,10 @@ class StepSelector(StepConfigABC):
 
     def replace_corrector(self, corrector: CorrectorSelector) -> None:
         self._step_config_instance.replace_corrector(corrector)
+        self.config = dataclasses.asdict(self._step_config_instance)
+
+    def replace_corrector_forcing_names(self, names: list[str]) -> None:
+        self._step_config_instance.replace_corrector_forcing_names(names)
         self.config = dataclasses.asdict(self._step_config_instance)
 
     @property
