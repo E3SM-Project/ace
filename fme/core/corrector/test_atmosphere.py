@@ -19,6 +19,8 @@ from .atmosphere import (
     EnergyBudgetConfig,
     _adjust_gen_dry_air_to_target,
     _clip_frozen_precipitation,
+    _energy_correction_factor,
+    _energy_temperature_sensitivity,
     _force_conserve_moisture,
     _force_conserve_total_energy,
     _force_zero_global_mean_moisture_advection,
@@ -1003,3 +1005,103 @@ def test_energy_budget_config_without_co2_heating_loads_unchanged():
         config=dacite.Config(strict=True),
     )
     assert round_trip.co2_heating == CO2HeatingConfig(reference_co2=CO2_REF)
+
+
+def _co2_corrected(co2: list[float], co2_heating: CO2HeatingConfig):
+    input_data, gen_data, forcing_data, vertical_coord, ops = _co2_heating_case(co2)
+    config = EnergyBudgetConfig(
+        "constant_temperature",
+        constant_unaccounted_heating=1.5,
+        co2_heating=co2_heating,
+    )
+    corrector = AtmosphereCorrectorConfig(total_energy_budget_correction=config)._build(
+        ops, vertical_coord, TIMESTEP
+    )
+    corrected = corrector(input_data, gen_data, forcing_data, None).corrected
+    return {k: v - gen_data[k] for k, v in corrected.items()}
+
+
+LEVELS = ["air_temperature_0", "air_temperature_1"]
+
+
+def test_co2_heating_uniform_profile_is_the_uniform_heating():
+    co2 = [CO2_REF, 2 * CO2_REF]
+    uniform = _co2_corrected(co2, CO2HeatingConfig(CO2_REF))
+    profiled = _co2_corrected(
+        co2, CO2HeatingConfig(CO2_REF, temperature_profile=[1.0, 1.0])
+    )
+    for name in LEVELS:
+        torch.testing.assert_close(profiled[name], uniform[name])
+
+
+def test_co2_heating_profile_keeps_the_column_energy_change():
+    co2 = [CO2_REF, 2 * CO2_REF, 0.7 * CO2_REF]
+    config = EnergyBudgetConfig(
+        "constant_temperature",
+        constant_unaccounted_heating=1.5,
+        co2_heating=CO2HeatingConfig(CO2_REF, temperature_profile=[-0.2, 1.0]),
+    )
+    heating = _implied_unaccounted_heating(co2, config)
+    expected = 1.5 + 5.35 * torch.log(torch.tensor(co2, dtype=torch.float64) / CO2_REF)
+    torch.testing.assert_close(heating, expected, atol=1e-6, rtol=0)
+
+
+def test_co2_heating_profile_shapes_only_the_co2_part():
+    """The CO2 part of the temperature correction follows the profile and is
+    horizontally uniform; the rest of the correction stays uniform."""
+    # the top level of the test coordinate holds most of the column energy
+    profile = [-0.2, 1.0]
+    config = CO2HeatingConfig(CO2_REF, temperature_profile=profile)
+    at_reference = _co2_corrected([CO2_REF, CO2_REF], config)
+    doubled = _co2_corrected([CO2_REF, 2 * CO2_REF], config)
+    # at the reference the correction is the uniform one
+    torch.testing.assert_close(
+        at_reference[LEVELS[1]], at_reference[LEVELS[0]], atol=1e-12, rtol=0
+    )
+    co2_part = [doubled[name] - at_reference[name] for name in LEVELS]
+    torch.testing.assert_close(
+        co2_part[0][0], torch.zeros_like(co2_part[0][0]), atol=1e-12, rtol=0
+    )
+    for part, weight in zip(co2_part, profile):
+        amplitude = part[1] / weight
+        torch.testing.assert_close(
+            amplitude, torch.full_like(amplitude, (co2_part[1][1, 0, 0] / profile[1]))
+        )
+    # warming where the profile is positive, for a positive heating
+    assert torch.all(co2_part[1][1] > 0) and torch.all(co2_part[0][1] < 0)
+
+
+def test_energy_temperature_sensitivity_is_the_energy_change_per_level():
+    input_data, _, forcing_data, vertical_coord, _ = _co2_heating_case([CO2_REF])
+    data = input_data | forcing_data
+    atmosphere = AtmosphereData(data, vertical_coord)
+    sensitivity = _energy_temperature_sensitivity(atmosphere, vertical_coord)
+    torch.testing.assert_close(
+        sensitivity.sum(dim=-1), _energy_correction_factor(atmosphere, vertical_coord)
+    )
+    for k, name in enumerate(LEVELS):
+        warmed = AtmosphereData({**data, name: data[name] + 1.0}, vertical_coord)
+        torch.testing.assert_close(
+            warmed.total_energy_ace2_path - atmosphere.total_energy_ace2_path,
+            sensitivity[..., k],
+        )
+
+
+def test_co2_heating_profile_must_match_the_levels():
+    with pytest.raises(ValueError, match="temperature_profile"):
+        _co2_corrected(
+            [2 * CO2_REF], CO2HeatingConfig(CO2_REF, temperature_profile=[1.0] * 3)
+        )
+
+
+def test_co2_heating_profile_must_add_energy():
+    with pytest.raises(ValueError, match="temperature_profile"):
+        _co2_corrected(
+            [2 * CO2_REF], CO2HeatingConfig(CO2_REF, temperature_profile=[-1.0, 0.0])
+        )
+
+
+@pytest.mark.parametrize("profile", [[0.0, 0.0], [1.0, float("nan")], []])
+def test_co2_heating_rejects_a_degenerate_profile(profile: list[float]):
+    with pytest.raises(ValueError, match="temperature_profile"):
+        CO2HeatingConfig(CO2_REF, temperature_profile=profile)

@@ -49,6 +49,17 @@ class CO2HeatingConfig:
     one of its ``corrector_forcing_names``, so it is loaded without being a
     network input.
 
+    By default ``H_co2`` is part of the vertically and horizontally uniform
+    temperature correction. With ``temperature_profile`` (one weight ``w_k``
+    per level, top first, as ``air_temperature_0`` is the top level) the CO2
+    part of the correction is instead ``a * w_k`` at level ``k``, uniform in
+    the horizontal, with ``a`` set so that the global-mean column energy
+    changes by ``H_co2`` times the timestep; the rest of the correction stays
+    uniform. The weights are a relative temperature-change shape: negative
+    weights cool a level (e.g. the stratosphere) while the column gains
+    ``H_co2``. Their energy-weighted sum must be positive, i.e. the shape must
+    warm the column overall.
+
     Parameters:
         reference_co2: The concentration ``C_ref`` at which the heating is zero,
             in the units of the forcing ``name``. Must be positive.
@@ -56,11 +67,15 @@ class CO2HeatingConfig:
             The default 5.35 is the simplified CO2 radiative forcing
             coefficient of Myhre et al. (1998).
         name: The name of the CO2 forcing variable.
+        temperature_profile: Optional relative temperature change of each
+            vertical level, top first, that distributes the CO2 heating.
+            Defaults to None (the CO2 heating is vertically uniform).
     """
 
     reference_co2: float
     forcing_per_ln_co2: float = 5.35
     name: str = "global_mean_co2"
+    temperature_profile: list[float] | None = None
 
     def __post_init__(self):
         if not (math.isfinite(self.reference_co2) and self.reference_co2 > 0):
@@ -70,6 +85,14 @@ class CO2HeatingConfig:
         if not math.isfinite(self.forcing_per_ln_co2):
             raise ValueError(
                 f"forcing_per_ln_co2 must be finite, got {self.forcing_per_ln_co2}"
+            )
+        if self.temperature_profile is not None and (
+            not all(math.isfinite(w) for w in self.temperature_profile)
+            or not any(w != 0.0 for w in self.temperature_profile)
+        ):
+            raise ValueError(
+                "temperature_profile must be finite and not all zero, got "
+                f"{self.temperature_profile}"
             )
 
     def heating(
@@ -252,6 +275,7 @@ class TotalEnergyBudgetCorrection:
     unaccounted_heating: float
     surface_upward_sw_from_net: bool = False
     co2_heating: CO2HeatingConfig | None = None
+    _profile_checked: bool = dataclasses.field(default=False, init=False)
 
     def __call__(
         self,
@@ -271,10 +295,21 @@ class TotalEnergyBudgetCorrection:
                 " is available."
             )
         unaccounted_heating: float | torch.Tensor = self.unaccounted_heating
+        profiled_heating: _ProfiledHeating | None = None
         if self.co2_heating is not None:
-            unaccounted_heating = unaccounted_heating + self.co2_heating.heating(
+            co2_heating = self.co2_heating.heating(
                 forcing_data, self.area_weighted_mean
             )
+            if self.co2_heating.temperature_profile is None:
+                unaccounted_heating = unaccounted_heating + co2_heating
+            else:
+                profiled_heating = _ProfiledHeating(
+                    co2_heating,
+                    self.co2_heating.temperature_profile,
+                    # checking syncs the device, so only check the first call
+                    check=not self._profile_checked,
+                )
+                self._profile_checked = True
         corrected = _force_conserve_total_energy(
             input_data=input_data,
             gen_data=gen_data,
@@ -285,6 +320,7 @@ class TotalEnergyBudgetCorrection:
             method=self.method,
             unaccounted_heating=unaccounted_heating,
             surface_upward_sw_from_net=self.surface_upward_sw_from_net,
+            profiled_heating=profiled_heating,
         )
         return corrected, corrector_state
 
@@ -685,6 +721,17 @@ def _force_conserve_moisture(
     return gen.modified_data
 
 
+@dataclasses.dataclass
+class _ProfiledHeating:
+    """A heating in W/m**2 (singleton horizontal dimensions) applied as a
+    temperature change with the given relative vertical profile, top first.
+    """
+
+    heating: torch.Tensor
+    temperature_profile: list[float]
+    check: bool = True
+
+
 def _force_conserve_total_energy(
     input_data: TensorMapping,
     gen_data: TensorMapping,
@@ -695,12 +742,15 @@ def _force_conserve_total_energy(
     method: Literal["constant_temperature"] = "constant_temperature",
     unaccounted_heating: float | torch.Tensor = 0.0,
     surface_upward_sw_from_net: bool = False,
+    profiled_heating: _ProfiledHeating | None = None,
 ) -> TensorDict:
     """Apply a correction to the generated data to conserve total energy.
 
     The unaccounted heating in W/m**2 is added to the global-mean energy flux
     into the atmosphere; a tensor must broadcast against the global means,
-    which keep singleton horizontal dimensions.
+    which keep singleton horizontal dimensions. A profiled heating is added
+    too, but its part of the temperature correction follows its vertical
+    profile instead of being uniform.
     """
     if method != "constant_temperature":
         raise NotImplementedError(
@@ -735,18 +785,105 @@ def _force_conserve_total_energy(
         input_energy_path_global_mean
         + (energy_flux_global_mean + unaccounted_heating) * timestep_seconds
     )
+    profiled_energy: float | torch.Tensor = 0.0
+    if profiled_heating is not None:
+        profiled_energy = profiled_heating.heating * timestep_seconds
+        desired_energy_path_global_mean = (
+            desired_energy_path_global_mean + profiled_energy
+        )
 
     energy_correction = desired_energy_path_global_mean - gen_energy_path_global_mean
     energy_to_temperature_factor = _energy_correction_factor(gen, vertical_coordinate)
     # take global mean to impose a spatially uniform temperature correction
     energy_to_temp_factor_gm = area_weighted_mean(energy_to_temperature_factor, True)
-    temperature_correction = energy_correction / energy_to_temp_factor_gm
+    temperature_correction = (
+        energy_correction - profiled_energy
+    ) / energy_to_temp_factor_gm
 
-    # apply same temperature correction to all vertical layers
     air_temperature_names = gen.get_all_vertical_level_names("air_temperature")
+    if profiled_heating is None:
+        # apply same temperature correction to all vertical layers
+        return {
+            name: gen.data[name] + temperature_correction
+            for name in air_temperature_names
+        }
+    profile_correction = _profiled_temperature_correction(
+        gen,
+        vertical_coordinate,
+        area_weighted_mean,
+        profiled_energy,
+        profiled_heating.temperature_profile,
+        check=profiled_heating.check,
+    )
     return {
-        name: gen.data[name] + temperature_correction for name in air_temperature_names
+        name: gen.data[name] + temperature_correction + profile_correction[..., k]
+        for k, name in enumerate(air_temperature_names)
     }
+
+
+def _profiled_temperature_correction(
+    gen: AtmosphereData,
+    vertical_coordinate: HasAtmosphereVerticalIntegral,
+    area_weighted_mean: AreaWeightedMean,
+    energy: torch.Tensor,
+    temperature_profile: list[float],
+    check: bool = True,
+) -> torch.Tensor:
+    """The horizontally uniform temperature change ``a * w_k`` of each level
+    that changes the global-mean column energy by ``energy`` (J/m**2).
+
+    With ``check``, raise if the profile does not warm the column overall
+    (this synchronizes the device).
+
+    Returns:
+        A tensor with singleton horizontal dimensions and the levels last.
+    """
+    sensitivity = _energy_temperature_sensitivity(gen, vertical_coordinate)
+    if len(temperature_profile) != sensitivity.shape[-1]:
+        raise ValueError(
+            f"temperature_profile has {len(temperature_profile)} weights, but "
+            f"there are {sensitivity.shape[-1]} vertical levels"
+        )
+    weights = torch.tensor(
+        temperature_profile, dtype=sensitivity.dtype, device=sensitivity.device
+    )
+    energy_per_amplitude = area_weighted_mean(
+        (sensitivity * weights).sum(dim=-1), keepdim=True
+    )
+    if check and not bool(torch.all(energy_per_amplitude > 0)):
+        raise ValueError(
+            "temperature_profile must warm the column overall (a positive "
+            f"energy-weighted sum), got {temperature_profile}"
+        )
+    amplitude = energy / energy_per_amplitude
+    return amplitude.unsqueeze(-1) * weights
+
+
+def _energy_temperature_sensitivity(
+    gen: AtmosphereData, vertical_coordinate: HasAtmosphereVerticalIntegral
+) -> torch.Tensor:
+    """The change of the column total energy (J/m**2) per kelvin of warming of
+    each level alone, levels last; its sum over levels is
+    ``_energy_correction_factor``.
+
+    Warming level ``j`` raises its internal energy and thickens it, which
+    lifts its own mass by half the thickening and all the mass above it by the
+    full thickening.
+    """
+    interface_pressure = vertical_coordinate.interface_pressure(gen.surface_pressure)
+    mass = interface_pressure.diff(dim=-1) / GRAVITY
+    q_times_dlogp = (
+        compute_layer_thickness(
+            interface_pressure, gen.air_temperature, gen.specific_total_water
+        )
+        * GRAVITY
+        / gen.air_temperature
+    )
+    mass_above = torch.cumsum(mass, dim=-1) - mass
+    return (
+        mass * (SPECIFIC_HEAT_OF_DRY_AIR_CONST_VOLUME + 0.5 * q_times_dlogp)
+        + q_times_dlogp * mass_above
+    )
 
 
 def _energy_correction_factor(
