@@ -4,7 +4,12 @@ import pytest
 import torch
 from torch_harmonics import InverseRealSHT
 
-from fme.ace.registry.stochastic_sfno import NoiseConditionedSFNO, isotropic_noise
+from fme.ace.registry.stochastic_sfno import (
+    NoiseConditionedSFNO,
+    NoiseConditionedSFNOBuilder,
+    isotropic_noise,
+    set_noise_scale,
+)
 from fme.core.device import get_device
 from fme.core.models.conditional_sfno.layers import Context
 
@@ -88,3 +93,41 @@ def test_noise_conditioned_sfno_onehot_labels():
     args, _ = mock_sfno.call_args
     context = args[1]
     assert context.labels.shape == (batch_size, n_labels)
+
+
+def _noise_seen_by_wrapped_module(noise_scale: float | None, seed: int) -> torch.Tensor:
+    mock_sfno = unittest.mock.MagicMock()
+    img_shape = (8, 16)
+    kwargs = {} if noise_scale is None else {"noise_scale": noise_scale}
+    model = NoiseConditionedSFNO(
+        conditional_model=mock_sfno, img_shape=img_shape, embed_dim_noise=4, **kwargs
+    )
+    torch.manual_seed(seed)
+    model(torch.randn(2, 3, *img_shape))
+    args, _ = mock_sfno.call_args
+    return args[1].noise
+
+
+@pytest.mark.parametrize("noise_scale", [0.0, 1.5, 2.0])
+def test_noise_scale_multiplies_noise(noise_scale: float):
+    default = _noise_seen_by_wrapped_module(None, seed=0)
+    unit = _noise_seen_by_wrapped_module(1.0, seed=0)
+    scaled = _noise_seen_by_wrapped_module(noise_scale, seed=0)
+    torch.testing.assert_close(unit, default, rtol=0, atol=0)
+    torch.testing.assert_close(scaled, noise_scale * default, rtol=0, atol=0)
+
+
+def test_set_noise_scale_updates_nested_models():
+    img_shape = (8, 16)
+    inner = NoiseConditionedSFNO(
+        conditional_model=unittest.mock.MagicMock(), img_shape=img_shape
+    )
+    container = torch.nn.ModuleList([torch.nn.Sequential(inner), torch.nn.Linear(1, 1)])
+    assert set_noise_scale(container, 1.5) == 1
+    assert inner.noise_scale == 1.5
+    assert set_noise_scale(torch.nn.Linear(1, 1), 1.5) == 0
+
+
+def test_builder_rejects_negative_noise_scale():
+    with pytest.raises(ValueError, match="noise_scale"):
+        NoiseConditionedSFNOBuilder(noise_scale=-1.0)

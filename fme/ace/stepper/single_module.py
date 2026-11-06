@@ -13,6 +13,7 @@ import xarray as xr
 from torch import nn
 
 from fme.ace.data_loading.batch_data import BatchData, PairedData, PrognosticState
+from fme.ace.registry.stochastic_sfno import set_noise_scale
 from fme.ace.requirements import DataRequirements, PrognosticStateDataRequirements
 from fme.ace.stepper.derived_forcings import DerivedForcingsConfig
 from fme.ace.stepper.loss_schedule import LossSchedule
@@ -2202,6 +2203,13 @@ class StepperOverrideConfig:
                     conserve_dry_air: true
                     total_energy_budget_correction:
                       method: constant_temperature
+
+        noise_scale: Factor multiplying the noise generated inside any
+            noise-conditioned module (e.g. ``NoiseConditionedSFNO``) before
+            the network uses it. Applied to the loaded weights in place; the
+            checkpoint must contain at least one noise-conditioned module.
+            Values other than 1.0 are out of distribution for the learned
+            noise conditioning; intended for sensitivity tests.
     """
 
     ocean: Literal["keep"] | OceanConfig | None = "keep"
@@ -2210,8 +2218,14 @@ class StepperOverrideConfig:
     prescribed_prognostic_names: Literal["keep"] | list[str] = "keep"
     corrector_forcing_names: Literal["keep"] | list[str] = "keep"
     corrector: Literal["keep"] | CorrectorSelector = "keep"
+    noise_scale: Literal["keep"] | float = "keep"
 
     def __post_init__(self):
+        if self.noise_scale != "keep" and self.noise_scale < 0:
+            raise ValueError(
+                f"StepperOverrideConfig.noise_scale must be >= 0, "
+                f"got {self.noise_scale}"
+            )
         if self.corrector != "keep" and not self.corrector.training_is_default():
             raise ValueError(
                 "StepperOverrideConfig.corrector must not set training-only "
@@ -2288,6 +2302,19 @@ def apply_stepper_override(
     Used by load_stepper and by coupled inference when loading component steppers.
     """
     _apply_stepper_override(stepper, stepper.replace_multi_call, override_config)
+    # Applied last: the overrides above can rebuild the step's modules.
+    if override_config is not None and override_config.noise_scale != "keep":
+        n_updated = set_noise_scale(stepper.modules, override_config.noise_scale)
+        if n_updated == 0:
+            raise ValueError(
+                "StepperOverrideConfig.noise_scale was set, but the loaded "
+                "stepper has no noise-conditioned modules."
+            )
+        logging.info(
+            "Set noise_scale=%s on %d noise-conditioned module(s).",
+            override_config.noise_scale,
+            n_updated,
+        )
 
 
 def apply_stepper_override_to_stepper_config(

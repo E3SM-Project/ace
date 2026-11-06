@@ -69,6 +69,11 @@ class NoiseConditionedModel(torch.nn.Module):
         inverse_sht: Optional inverse spherical harmonic transform callable.
             If provided, isotropic noise is generated via SHT; otherwise
             gaussian noise is used.
+        noise_scale: Factor multiplying the generated noise before the
+            wrapped module sees it. 1.0 (default) leaves the noise unchanged.
+            Values other than 1.0 put the noise outside the distribution the
+            conditioning layers were trained on; intended for inference-time
+            sensitivity tests.
     """
 
     def __init__(
@@ -82,9 +87,11 @@ class NoiseConditionedModel(torch.nn.Module):
         inverse_sht: Callable[[torch.Tensor], torch.Tensor] | None = None,
         lmax: int = 0,
         mmax: int = 0,
+        noise_scale: float = 1.0,
     ):
         super().__init__()
         self.conditional_model = conditional_model
+        self.noise_scale = noise_scale
         self.embed_dim = embed_dim_noise
         self.img_shape = img_shape
         self._inverse_sht = inverse_sht
@@ -143,6 +150,8 @@ class NoiseConditionedModel(torch.nn.Module):
                 device=x.device,
                 dtype=x.dtype,
             )
+        if self.noise_scale != 1.0:
+            noise = noise * self.noise_scale
 
         if labels is not None and self.label_embedding is not None:
             labels = self.label_embedding(labels)
@@ -174,6 +183,28 @@ class NoiseConditionedModel(torch.nn.Module):
 
 # Backward-compatible alias
 NoiseConditionedSFNO = NoiseConditionedModel
+
+
+def set_noise_scale(module: torch.nn.Module, noise_scale: float) -> int:
+    """Set the noise scale of every NoiseConditionedModel within ``module``.
+
+    The isinstance check is needed because the noise-conditioned wrapper can
+    sit anywhere in a loaded stepper's module tree (e.g. under DDP or
+    multi-call wrappers), and only it has a noise scale.
+
+    Args:
+        module: Module tree to search, e.g. a loaded stepper's modules.
+        noise_scale: Factor multiplying the generated noise.
+
+    Returns:
+        The number of NoiseConditionedModel instances updated.
+    """
+    n_updated = 0
+    for submodule in module.modules():
+        if isinstance(submodule, NoiseConditionedModel):
+            submodule.noise_scale = noise_scale
+            n_updated += 1
+    return n_updated
 
 
 # this is based on the call signature of SphericalFourierNeuralOperatorNet at
@@ -250,6 +281,10 @@ class NoiseConditionedSFNOBuilder(ModuleConfig):
             within the observed envelope (no-op when it already does).
             Bounds the global-mean of the latent the transformer blocks see
             at inference to the range observed in training.
+        noise_scale: Factor multiplying the generated noise before the
+            network uses it. 1.0 (default) leaves the noise unchanged. For an
+            existing checkpoint, set it at inference through
+            ``StepperOverrideConfig.noise_scale``.
     """
 
     filter_type: Literal["linear", "makani-linear"] = "linear"
@@ -283,6 +318,7 @@ class NoiseConditionedSFNOBuilder(ModuleConfig):
     filter_preserves_global_mean: bool = False
     spectral_ratio: float = 1.0
     clip_latent_global_means: bool = False
+    noise_scale: float = 1.0
 
     @classmethod
     def remove_deprecated_keys(cls, state: Mapping[str, Any]) -> dict[str, Any]:
@@ -321,6 +357,8 @@ class NoiseConditionedSFNOBuilder(ModuleConfig):
             filter_type=self.filter_type,
             local_blocks=bool(self.local_blocks),
         )
+        if self.noise_scale < 0:
+            raise ValueError(f"noise_scale must be >= 0, got {self.noise_scale}")
 
     def build(
         self,
@@ -391,4 +429,5 @@ class NoiseConditionedSFNOBuilder(ModuleConfig):
             inverse_sht=inverse_sht,
             lmax=lmax,
             mmax=mmax,
+            noise_scale=self.noise_scale,
         )

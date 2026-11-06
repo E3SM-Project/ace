@@ -19,20 +19,41 @@ the random_state; that path is covered by
 import dataclasses
 
 import numpy as np
+import pytest
 import torch
 import xarray as xr
 
 import fme
 from fme.ace.data_loading.batch_data import BatchData, PrognosticState
-from fme.ace.registry.stochastic_sfno import NoiseConditionedSFNOBuilder
+from fme.ace.registry.stochastic_sfno import (
+    NoiseConditionedModel,
+    NoiseConditionedSFNOBuilder,
+)
 from fme.ace.stepper.derived_forcings import DerivedForcingsConfig
-from fme.ace.stepper.single_module import Stepper, StepperConfig
+from fme.ace.stepper.single_module import (
+    Stepper,
+    StepperConfig,
+    StepperOverrideConfig,
+    apply_stepper_override,
+)
 from fme.core.random_state import RandomState
+from fme.core.registry import CorrectorSelector
 from fme.core.registry.module import ModuleSelector
 from fme.core.step import SingleModuleStepConfig, StepSelector
 from fme.core.testing import get_dataset_info, trivial_network_and_loss_normalization
 
 DEVICE = fme.get_device()
+
+
+class Linear1x1(torch.nn.Module):
+    """A deterministic module with no noise conditioning."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(1, 1, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(x)
 
 
 def _get_noise_conditioned_stepper(
@@ -205,3 +226,73 @@ def test_zero_noise_dimension_is_deterministic_without_seed():
     run_1 = _rollout(stepper, _seed_initial_condition(ic, None), forcing, [3])
     run_2 = _rollout(stepper, _seed_initial_condition(ic, None), forcing, [3])
     torch.testing.assert_close(run_1, run_2, rtol=0, atol=0)
+
+
+def test_noise_scale_override_scales_noise_of_loaded_stepper():
+    """A noise_scale override changes a seeded rollout only when it is not 1.0,
+    and setting it to 0 makes the stochastic model deterministic."""
+    img_shape = (8, 16)
+    n_steps = 3
+    stepper = _get_noise_conditioned_stepper(img_shape=img_shape)
+    ic, forcing = _get_ic_and_forcing(n_steps, img_shape)
+
+    def seeded_rollout(seed: int) -> torch.Tensor:
+        return _rollout(
+            stepper,
+            _seed_initial_condition(ic, RandomState.from_seed(seed)),
+            forcing,
+            [n_steps],
+        )
+
+    baseline = seeded_rollout(0)
+    apply_stepper_override(stepper, StepperOverrideConfig(noise_scale=1.0))
+    torch.testing.assert_close(seeded_rollout(0), baseline, rtol=0, atol=0)
+    apply_stepper_override(stepper, StepperOverrideConfig(noise_scale=2.0))
+    assert not torch.allclose(seeded_rollout(0), baseline)
+    apply_stepper_override(stepper, StepperOverrideConfig(noise_scale=0.0))
+    torch.testing.assert_close(seeded_rollout(0), seeded_rollout(1), rtol=0, atol=0)
+
+
+def test_noise_scale_override_survives_corrector_override():
+    """The noise scale is applied after overrides that rebuild the step."""
+    stepper = _get_noise_conditioned_stepper()
+    apply_stepper_override(
+        stepper,
+        StepperOverrideConfig(
+            corrector=CorrectorSelector(type="atmosphere_corrector", config={}),
+            noise_scale=1.5,
+        ),
+    )
+    scales = [
+        m.noise_scale
+        for m in stepper.modules.modules()
+        if isinstance(m, NoiseConditionedModel)
+    ]
+    assert scales == [1.5]
+
+
+def test_noise_scale_override_requires_noise_conditioned_module():
+    config = StepperConfig(
+        step=StepSelector(
+            type="single_module",
+            config=dataclasses.asdict(
+                SingleModuleStepConfig(
+                    builder=ModuleSelector(
+                        type="prebuilt", config={"module": Linear1x1()}
+                    ),
+                    in_names=["a"],
+                    out_names=["a"],
+                    normalization=trivial_network_and_loss_normalization({"a"}),
+                )
+            ),
+        ),
+        derived_forcings=DerivedForcingsConfig(),
+    )
+    stepper = config.get_stepper(get_dataset_info(img_shape=(8, 16)))
+    with pytest.raises(ValueError, match="no noise-conditioned modules"):
+        apply_stepper_override(stepper, StepperOverrideConfig(noise_scale=1.5))
+
+
+def test_negative_noise_scale_override_rejected():
+    with pytest.raises(ValueError, match="noise_scale"):
+        StepperOverrideConfig(noise_scale=-0.5)
