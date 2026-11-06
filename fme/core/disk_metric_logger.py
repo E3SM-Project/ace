@@ -4,6 +4,8 @@ import logging
 import os
 from typing import Any
 
+import numpy as np
+
 METRICS_FILENAME = "metrics.jsonl"
 
 
@@ -77,6 +79,12 @@ def _extract_serializable(data: dict[str, Any]) -> dict[str, Any]:
     """Return only JSON-serializable entries from *data*."""
     result: dict[str, Any] = {}
     for key, value in data.items():
+        # Aggregators reduce metrics to numpy scalars or 0-d arrays, which
+        # json cannot encode; convert those to Python scalars.
+        if isinstance(value, np.generic) or (
+            isinstance(value, np.ndarray) and value.ndim == 0
+        ):
+            value = value.item()
         if isinstance(value, int | float | bool):
             result[key] = value
         elif isinstance(value, str):

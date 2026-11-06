@@ -2,6 +2,7 @@ import json
 import math
 import os
 
+import numpy as np
 import pytest
 
 from fme.core.disk_metric_logger import METRICS_FILENAME, DiskMetricLogger, read_metrics
@@ -99,6 +100,26 @@ def test_non_scalar_values_are_skipped(log_dir):
     records = read_metrics(log_dir)
     assert len(records) == 1
     assert records[0] == {"step": 0, "loss": 0.5, "count": 10}
+
+
+def test_numpy_scalars_are_logged(log_dir):
+    """Aggregators report reduced metrics (e.g. the ensemble CRPS) as numpy
+    scalars or zero-dimensional arrays; they are scalars and must be kept, while
+    arrays with elements along a dimension are still skipped."""
+    logger = DiskMetricLogger(log_dir)
+    logger.log(
+        {
+            "crps": np.array(0.25, dtype=np.float32),
+            "rmse": np.float64(1.5),
+            "count": np.int64(3),
+            "profile": np.array([1.0, 2.0]),
+        },
+        step=0,
+    )
+    logger.close()
+
+    records = read_metrics(log_dir)
+    assert records[0] == {"step": 0, "crps": 0.25, "rmse": 1.5, "count": 3}
 
 
 def test_all_non_scalar_skips_entire_line(log_dir):
