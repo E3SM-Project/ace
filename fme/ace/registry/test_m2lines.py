@@ -158,3 +158,34 @@ def test_noise_conditioned_samudra_draws_independent_noise_per_sample():
         output = model(x)
     assert not torch.allclose(output[0], output[1])
     assert not torch.allclose(output[1], output[2])
+
+
+def test_noise_conditioned_samudra_is_reproducible_under_a_fixed_seed():
+    """The noise is drawn from the torch RNG on every call, so a fixed seed
+    reproduces a member exactly and a different seed gives a different one.
+    """
+    torch.manual_seed(0)
+    img_shape = (16, 32)
+    builder = SamudraBuilder(
+        ch_width=[8, 12],
+        dilation=[1, 2],
+        n_layers=[1, 1],
+        noise_embed_dim=6,
+        conditioned_blocks="all_blocks",
+    )
+    model = builder.build(4, 2, DatasetInfo(img_shape=img_shape))
+    for module in model.modules():
+        if isinstance(module, MultiResolutionFiLM):
+            torch.nn.init.normal_(module.W_scale.weight, std=0.1)
+            torch.nn.init.normal_(module.W_bias.weight, std=0.1)
+    x = torch.randn(2, 4, *img_shape)
+
+    def run(seed: int) -> torch.Tensor:
+        torch.manual_seed(seed)
+        with torch.no_grad():
+            return model(x)
+
+    first = run(1)
+    assert first.shape == (2, 2, *img_shape)
+    torch.testing.assert_close(run(1), first, rtol=0, atol=0)
+    assert not torch.allclose(run(2), first)

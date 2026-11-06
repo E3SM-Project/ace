@@ -245,9 +245,7 @@ optimization:
       kwargs:
         T_max: 1
 stepper_training:
-  n_forward_steps: 2
-  loss:
-    type: "MSE"
+{stepper_training}
 stepper:
   input_masking:
     mask_value: 0
@@ -270,6 +268,7 @@ stepper:
           norm: batch
           norm_kwargs:
             track_running_stats: false
+{builder_extra}
       corrector:
         type: "ocean_corrector"
         config:
@@ -277,8 +276,7 @@ stepper:
             sea_ice_fraction_name: sea_ice_fraction
             land_fraction_name: land_fraction
           ocean_heat_content_correction:
-            method: scaled_temperature
-            constant_unaccounted_heating: 0.1
+{ohc_correction}
 inference:
   - aggregator:
       monthly_reference_data: {monthly_data_filename}
@@ -294,6 +292,31 @@ inference:
     n_forward_steps: {inference_forward_steps}
     forward_steps_in_memory: 2
 """
+
+_DETERMINISTIC_STEPPER_TRAINING = """  n_forward_steps: 2
+  loss:
+    type: MSE"""
+
+# The stochastic ocean: noise-conditioned Samudra trained on the fair CRPS +
+# energy-score ensemble loss with two members, as ACE's stochastic SFNO is.
+_STOCHASTIC_STEPPER_TRAINING = """  n_forward_steps: 2
+  n_ensemble: 2
+  loss:
+    type: EnsembleLoss
+    kwargs:
+      crps_weight: 0.9
+      energy_score_weight: 0.1"""
+
+_STOCHASTIC_BUILDER_EXTRA = """          noise_embed_dim: 4
+          conditioned_blocks: all_blocks"""
+
+_SCALED_TEMPERATURE_OHC_CORRECTION = """            method: scaled_temperature
+            constant_unaccounted_heating: 0.1"""
+
+_ADDITIVE_PROFILE_OHC_CORRECTION = """            method: additive_profile
+            profile: exponential
+            e_folding_depth: 250.0
+            constant_unaccounted_heating: 0.0"""
 
 _INFERENCE_CONFIG_TEMPLATE = """
 experiment_dir: {results_dir}
@@ -349,8 +372,21 @@ def _get_test_yaml_files(
     max_epochs=1,
     inference_forward_steps=2,
     save_per_epoch_diagnostics=False,
+    stochastic=False,
 ):
     train_config_content = _TRAIN_CONFIG_TEMPLATE
+    if stochastic:
+        stepper_training, builder_extra, ohc_correction = (
+            _STOCHASTIC_STEPPER_TRAINING,
+            _STOCHASTIC_BUILDER_EXTRA,
+            _ADDITIVE_PROFILE_OHC_CORRECTION,
+        )
+    else:
+        stepper_training, builder_extra, ohc_correction = (
+            _DETERMINISTIC_STEPPER_TRAINING,
+            "",
+            _SCALED_TEMPERATURE_OHC_CORRECTION,
+        )
 
     train_string = train_config_content.format(
         train_data_path=train_data_path,
@@ -365,6 +401,9 @@ def _get_test_yaml_files(
         max_epochs=max_epochs,
         inference_forward_steps=inference_forward_steps,
         save_per_epoch_diagnostics=str(save_per_epoch_diagnostics).lower(),
+        stepper_training=stepper_training,
+        builder_extra=builder_extra,
+        ohc_correction=ohc_correction,
     )
 
     inference_string = _INFERENCE_CONFIG_TEMPLATE.format(
@@ -411,6 +450,7 @@ def _setup(
     inference_forward_steps=10,
     save_per_epoch_diagnostics=True,
     nz_levels=2,
+    stochastic=False,
 ):
     if not path.exists():
         path.mkdir(parents=True, exist_ok=True)
@@ -505,6 +545,7 @@ def _setup(
         max_epochs=max_epochs,
         inference_forward_steps=inference_forward_steps,
         save_per_epoch_diagnostics=save_per_epoch_diagnostics,
+        stochastic=stochastic,
     )
     return train_config_filename, inference_config_filename
 
@@ -600,3 +641,54 @@ def test_train_and_inference(tmp_path):
         assert len(ds) > 0
         for var in ds.data_vars:
             assert not np.isnan(ds[var].values).any()
+
+
+@pytest.mark.medium_duration
+def test_train_stochastic_ocean_with_ensemble_loss(tmp_path):
+    """A noise-conditioned Samudra trains on the two-member CRPS ensemble loss
+    through the masked (NaN-over-land) ocean data and the heat-content
+    corrector, and the loss gradient reaches the noise conditioning.
+    """
+    train_config, _ = _setup(
+        tmp_path, inference_forward_steps=2, n_time=6, stochastic=True
+    )
+    with mock_wandb() as wandb:
+        wandb.configure(log_to_wandb=True)
+        train_main(yaml_config=train_config)
+        wandb_logs = wandb.get_logs()
+
+    logs: dict = {}
+    for log in wandb_logs:
+        logs.update(log)
+    for key in ("train/mean/loss", "val/mean/loss"):
+        assert key in logs, key
+        assert np.isfinite(logs[key]), f"{key} = {logs[key]}"
+    # validation scores the two members as an ensemble, over the ocean only
+    for name in ("sst", "thetao_0", "ocean_heat_content"):
+        crps = np.asarray(logs[f"val/ensemble/crps/{name}"])
+        assert np.isfinite(crps).all(), f"{name} CRPS {crps}"
+
+    checkpoint = torch.load(
+        tmp_path / "results" / "training_checkpoints" / "ckpt.tar",
+        map_location="cpu",
+        weights_only=False,
+    )
+    state = checkpoint["stepper"]["step"]
+    film = {
+        k: v
+        for k, v in _flatten_tensors(state).items()
+        if "noise_conditioning" in k and k.endswith(".weight")
+    }
+    assert film, "no noise-conditioning weights in the checkpoint"
+    # zero-initialized, so a non-zero weight means the loss trained it
+    assert any(v.abs().max() > 0 for v in film.values())
+
+
+def _flatten_tensors(state, prefix: str = "") -> dict[str, torch.Tensor]:
+    out: dict[str, torch.Tensor] = {}
+    if isinstance(state, torch.Tensor):
+        out[prefix] = state
+    elif isinstance(state, dict):
+        for key, value in state.items():
+            out.update(_flatten_tensors(value, f"{prefix}.{key}" if prefix else key))
+    return out
