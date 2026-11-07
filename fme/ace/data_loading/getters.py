@@ -6,7 +6,7 @@ import torch.utils.data
 from fme.ace.data_loading.batch_data import BatchData
 from fme.ace.data_loading.dataloader import get_data_loader
 from fme.ace.requirements import DataRequirements, PrognosticStateDataRequirements
-from fme.core.dataset.dataset import DatasetItem
+from fme.core.dataset.dataset import DatasetABC, DatasetItem
 from fme.core.dataset.merged import MergeNoConcatDatasetConfig
 from fme.core.dataset.subset import SubsetDataset
 from fme.core.dataset.time_augment import TimeAugmentDatasetConfig
@@ -49,7 +49,7 @@ class CollateFn:
 
 
 def _get_sampler(
-    dataset: torch.utils.data.Dataset,
+    dataset: DatasetABC,
     sample_with_replacement_dataset_size: int | None,
     train: bool,
 ) -> torch.utils.data.Sampler:
@@ -60,13 +60,9 @@ def _get_sampler(
             "parallelism. Spatial co-ranks would draw different samples, "
             "producing corrupted data after scatter_spatial reassembly."
         )
-        local_sample_with_replacement_dataset_size = (
-            sample_with_replacement_dataset_size // dist.total_data_parallel_ranks
-        )
-        sampler = torch.utils.data.RandomSampler(
-            dataset,
-            num_samples=local_sample_with_replacement_dataset_size,
-            replacement=True,
+        sampler: torch.utils.data.Sampler = dist.get_replacement_sampler(
+            len(dataset),
+            sample_with_replacement_dataset_size,
         )
     else:
         sampler = dist.get_sampler(dataset, shuffle=train)

@@ -8,6 +8,7 @@ import torch
 
 from fme.core import metrics
 from fme.core.device import using_gpu
+from fme.core.generics.sampler import DataParallelReplacementSampler
 
 from .base import DistributedBackend
 from .model_torch_distributed import ModelTorchDistributed
@@ -246,6 +247,22 @@ class Distributed:
             rank=self._distributed.data_parallel_rank,
             seed=self._seed,
             drop_last=drop_last,
+        )
+
+    def get_replacement_sampler(
+        self, dataset_size: int, total_num_samples: int
+    ) -> DataParallelReplacementSampler:
+        """
+        Sampler that draws ``total_num_samples`` with replacement per epoch,
+        split across data-parallel ranks so that each rank draws different
+        samples.
+        """
+        return DataParallelReplacementSampler(
+            dataset_size=dataset_size,
+            total_num_samples=total_num_samples,
+            num_replicas=self._distributed.total_data_parallel_ranks,
+            rank=self._distributed.data_parallel_rank,
+            seed=self._seed,
         )
 
     def local_batch_size(self, batch_size: int) -> int:

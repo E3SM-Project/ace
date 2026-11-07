@@ -5,7 +5,11 @@ from typing import Generic, Self, TypeVar, final
 import torch
 
 from fme.core.generics.dataset import GenericDataset
+from fme.core.generics.sampler import DataParallelReplacementSampler
 from fme.core.rand import alternate_seed
+
+# Samplers whose order depends on the epoch passed to set_epoch.
+_EPOCH_SAMPLERS = (torch.utils.data.DistributedSampler, DataParallelReplacementSampler)
 
 _T = TypeVar("_T")
 _BD = TypeVar("_BD", covariant=True)  # collate_fn return type, i.e. "batch data"
@@ -121,10 +125,10 @@ class GenericDataLoader(Generic[_BD]):
     @final
     def set_epoch(self, epoch: int):
         self._dataset.set_epoch(epoch)
-        if isinstance(self._sampler, torch.utils.data.DistributedSampler):
+        if isinstance(self._sampler, _EPOCH_SAMPLERS):
             self._sampler.set_epoch(epoch)
 
     @final
     def alternate_shuffle(self):
-        if isinstance(self._sampler, torch.utils.data.DistributedSampler):
+        if isinstance(self._sampler, _EPOCH_SAMPLERS):
             self._sampler.set_epoch(alternate_seed(self._sampler.epoch))
