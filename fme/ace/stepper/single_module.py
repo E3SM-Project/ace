@@ -16,6 +16,11 @@ from fme.ace.data_loading.batch_data import BatchData, PairedData, PrognosticSta
 from fme.ace.registry.stochastic_sfno import set_noise_scale
 from fme.ace.requirements import DataRequirements, PrognosticStateDataRequirements
 from fme.ace.stepper.derived_forcings import DerivedForcingsConfig
+from fme.ace.stepper.forcing_jitter import (
+    ForcingJitterConfig,
+    draw_forcing_scale,
+    validate_forcing_jitter,
+)
 from fme.ace.stepper.loss_schedule import LossSchedule
 from fme.ace.stepper.parameter_init import (
     ParameterInitializationConfig,
@@ -348,6 +353,16 @@ def _get_time_dim_size(data: TensorDict) -> int:
 
 def _clip_time_dim(data: TensorDict, time_dim_size: int) -> TensorDict:
     return {k: v[:, :time_dim_size] for k, v in data.items()}
+
+
+def _scale_input_forcing(
+    input_forcing: TensorMapping, scale: TensorMapping
+) -> TensorDict:
+    result = dict(input_forcing)
+    for name, factor in scale.items():
+        value = result[name]
+        result[name] = value * factor.view(-1, *([1] * (value.ndim - 1)))
+    return result
 
 
 @dataclasses.dataclass
@@ -1351,7 +1366,15 @@ class Stepper:
         labels: BatchLabels | None,
         data_mask: TensorMapping | None = None,
         stepper_state: StepperState | None = None,
+        input_forcing_scale: TensorMapping | None = None,
     ) -> Generator[StepOutput, None, None]:
+        """Yield the output of each step.
+
+        ``input_forcing_scale`` optionally holds per-sample factors, shape
+        ``[n_batch]``, by which input-only variables are multiplied in the
+        network input only; the data given to the corrector and ocean at the
+        output time is unchanged.
+        """
         state = {k: ic_dict[k].squeeze(self.TIME_DIM) for k in ic_dict}
         if (
             stepper_state is not None
@@ -1370,6 +1393,8 @@ class Stepper:
                 )
                 for k in self._input_only_names
             }
+            if input_forcing_scale is not None:
+                input_forcing = _scale_input_forcing(input_forcing, input_forcing_scale)
             next_step_input_dict = {
                 k: forcing_dict[k][:, step + 1]
                 for k in self._step_obj.next_step_input_names
@@ -1707,6 +1732,9 @@ class TrainStepperConfig:
         parameter_init: The parameter initialization configuration for fine-tuning.
         corrector_loss: Optional configuration for consuming the corrector's
             correction deltas in the loss.
+        forcing_jitter: Multiplicative jitters of forcings' network inputs,
+            drawn per training sample and held over its rollout window (see
+            ``ForcingJitterConfig``). Not applied in validation or inference.
         prescribe_sst_in_loss_target: Whether to blend the sea surface
             temperature into the loss target's surface temperature as each
             step blends it into its output, from the target time's SST and
@@ -1737,8 +1765,12 @@ class TrainStepperConfig:
     )
     corrector_loss: CorrectorLossConfig | None = None
     prescribe_sst_in_loss_target: bool = False
+    forcing_jitter: list[ForcingJitterConfig] = dataclasses.field(default_factory=list)
 
     def __post_init__(self):
+        names = [c.name for c in self.forcing_jitter]
+        if len(set(names)) != len(names):
+            raise ValueError(f"forcing_jitter names must be unique, got {names}")
         if self.pushforward_steps < 0:
             raise ValueError(
                 f"pushforward_steps must be non-negative, got {self.pushforward_steps}"
@@ -1891,8 +1923,12 @@ class TrainStepper(
                     "prescribed_prognostic_names: the output is then the raw "
                     "data, which the blended target would differ from."
                 )
+        validate_forcing_jitter(config.forcing_jitter, stepper._input_only_names)
         self._stepper = stepper
         self._config = config
+        # jitter only while training; the trainer calls set_train before each
+        # training epoch and set_eval before validation and inference
+        self._training = False
         self._loss_schedule = LossSchedule(
             n_forward_steps_schedule=config.n_forward_steps_schedule,
         )
@@ -2005,6 +2041,11 @@ class TrainStepper(
             )
         input_ensemble_data = input_data.as_batch_data().broadcast_ensemble(n_ensemble)
         forcing_ensemble_data = data.broadcast_ensemble(n_ensemble)
+        input_forcing_scale = None
+        if self._training and len(self._config.forcing_jitter) > 0:
+            input_forcing_scale = draw_forcing_scale(
+                self._config.forcing_jitter, data.time.sizes["sample"], n_ensemble
+            )
         output_generator = self._stepper.predict_generator(
             input_ensemble_data.data,
             forcing_ensemble_data.data,
@@ -2013,6 +2054,7 @@ class TrainStepper(
             labels=input_ensemble_data.labels,
             data_mask=forcing_ensemble_data.data_mask,
             stepper_state=input_ensemble_data.stepper_state,
+            input_forcing_scale=input_forcing_scale,
         )
         loss_target = (
             self._stepper.prescribe_target_sst(target_data.data)
@@ -2141,10 +2183,12 @@ class TrainStepper(
         self._loss_schedule.seed_eval(seed)
 
     def set_eval(self) -> None:
+        self._training = False
         self._loss_schedule.set_eval()
         self._stepper.set_eval()
 
     def set_train(self) -> None:
+        self._training = True
         self._loss_schedule.set_train()
         self._stepper.set_train()
 

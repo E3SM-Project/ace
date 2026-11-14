@@ -30,6 +30,7 @@ from fme.ace.inference.test_evaluator import (
 )
 from fme.ace.registry.sfno import SphericalFourierNeuralOperatorBuilder
 from fme.ace.stepper.derived_forcings import DerivedForcingsConfig, ForcingDeriver
+from fme.ace.stepper.forcing_jitter import ForcingJitterConfig
 from fme.ace.stepper.insolation.config import InsolationConfig, NameConfig, ValueConfig
 from fme.ace.stepper.loss_schedule import EpochNotProvidedError
 from fme.ace.stepper.single_module import (
@@ -103,6 +104,7 @@ from fme.core.step.args import StepArgs
 from fme.core.step.multi_call import MultiCallConfig
 from fme.core.step.single_module import ResidualPredictionConfig, SingleModuleStep
 from fme.core.stepper_state import StepperState
+from fme.core.tensors import repeat_interleave_batch_dim
 from fme.core.testing import (
     get_dataset_info,
     trivial_network_and_loss_normalization,
@@ -4338,3 +4340,90 @@ def test_step_masks_unprescribed_surface_temperature_like_the_output():
     expected = torch.where(mask == 0, torch.nan, input_data["a"] + 1)
     torch.testing.assert_close(unprescribed, expected, equal_nan=True)
     assert torch.isnan(result.output["a"][:, 0]).all()
+
+
+def _jitter_train_stepper(sigma: float = 0.5) -> TrainStepper:
+    """ChannelSum network: output a = a + c, with c a forcing."""
+    config = _get_stepper_config(["a", "c"], ["a"], module_name="ChannelSum")
+    return _get_train_stepper(
+        config,
+        loss=StepLossConfig(type="EnsembleLoss"),
+        n_ensemble=2,
+        forcing_jitter=[ForcingJitterConfig(sigma=sigma, name="c")],
+    )
+
+
+def _record_step_args(stepper: TrainStepper) -> list[StepArgs]:
+    step_obj = stepper._stepper._step_obj
+    original = step_obj.step
+    calls: list[StepArgs] = []
+
+    def spy(args, wrapper=lambda x: x):
+        calls.append(args)
+        return original(args, wrapper=wrapper)
+
+    step_obj.step = spy  # type: ignore[method-assign]
+    return calls
+
+
+def test_forcing_jitter_scales_network_input_per_sample_in_training():
+    torch.manual_seed(0)
+    n_steps = 3
+    data = get_data(["a", "c"], n_samples=4, n_time=n_steps + 1).data
+    stepper = _jitter_train_stepper()
+    calls = _record_step_args(stepper)
+    stepper.set_train()
+    stepper.train_on_batch(data, NullOptimization())
+    assert len(calls) == n_steps
+    true_c = repeat_interleave_batch_dim(data.data, 2)["c"]
+    factors = []
+    for step, args in enumerate(calls):
+        factor = args.input["c"] / true_c[:, step]
+        # one factor per sample, constant in space
+        assert torch.allclose(factor, factor[:, :1, :1].expand_as(factor))
+        factors.append(factor[:, 0, 0])
+        # the corrector and ocean get the true forcing at the output time
+        torch.testing.assert_close(args.next_step_input_data["c"], true_c[:, step + 1])
+    # the factor is held over the rollout window
+    for factor in factors[1:]:
+        torch.testing.assert_close(factor, factors[0])
+    # ensemble members of a sample share it, samples differ
+    torch.testing.assert_close(factors[0][0::2], factors[0][1::2])
+    assert len(set(factors[0][0::2].tolist())) == 4
+    assert not torch.allclose(factors[0], torch.ones_like(factors[0]))
+
+
+def test_forcing_jitter_not_applied_in_eval():
+    torch.manual_seed(0)
+    data = get_data(["a", "c"], n_samples=4, n_time=3).data
+    stepper = _jitter_train_stepper()
+    calls = _record_step_args(stepper)
+    stepper.set_train()
+    stepper.set_eval()
+    stepper.train_on_batch(data, NullOptimization())
+    true_c = repeat_interleave_batch_dim(data.data, 2)["c"]
+    for step, args in enumerate(calls):
+        torch.testing.assert_close(args.input["c"], true_c[:, step])
+
+
+def test_forcing_jitter_requires_input_only_name():
+    config = _get_stepper_config(["a", "c"], ["a"], module_name="ChannelSum")
+    with pytest.raises(ValueError, match="not an input-only variable"):
+        _get_train_stepper(
+            config,
+            loss=StepLossConfig(type="MSE"),
+            forcing_jitter=[ForcingJitterConfig(sigma=0.1, name="a")],
+        )
+
+
+@pytest.mark.parametrize("sigma", [0.0, -0.1, float("nan")])
+def test_forcing_jitter_config_validates_sigma(sigma: float):
+    with pytest.raises(ValueError, match="sigma"):
+        ForcingJitterConfig(sigma=sigma)
+
+
+def test_forcing_jitter_names_unique():
+    with pytest.raises(ValueError, match="unique"):
+        TrainStepperConfig(
+            forcing_jitter=[ForcingJitterConfig(sigma=0.1), ForcingJitterConfig(0.2)]
+        )
