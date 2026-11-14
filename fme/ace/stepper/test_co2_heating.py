@@ -15,11 +15,15 @@ from fme.ace.data_loading.batch_data import BatchData
 from fme.ace.stepper.single_module import (
     StepperConfig,
     StepperOverrideConfig,
+    TrainStepperConfig,
     load_stepper,
 )
 from fme.core.atmosphere_data import AtmosphereData
 from fme.core.coordinates import HybridSigmaPressureCoordinate, LatLonCoordinates
 from fme.core.device import get_device
+from fme.core.ema import EMATracker
+from fme.core.loss import StepLossConfig
+from fme.core.optimization import OptimizationConfig
 from fme.core.registry.corrector import CorrectorSelector
 from fme.core.registry.module import ModuleSelector
 from fme.core.step import SingleModuleStepConfig, StepSelector
@@ -255,3 +259,77 @@ def test_override_rejects_corrector_forcing_names_that_are_network_inputs(
     torch.save({"stepper": trained.get_state()}, path)
     with pytest.raises(ValueError, match="corrector_forcing_name"):
         load_stepper(path, StepperOverrideConfig(corrector_forcing_names=["HGTsfc"]))
+
+
+LEARNED_B = {
+    "reference_co2": CO2_REF,
+    "learn_forcing_per_ln_co2": True,
+    "coefficient_scale": 10.0,
+}
+
+
+def _train_batch(co2: list[float]) -> BatchData:
+    """A one-step training window whose target is the initial state warmed by
+    5 K at every level, so the loss pulls the CO2 heating up."""
+    ic, forcing, ic_data = _data(co2)
+    data = dict(forcing.data)
+    for name in PROGNOSTIC:
+        data[name] = torch.stack([ic_data[name], ic_data[name]], dim=1)
+    for name in ["air_temperature_0", "air_temperature_1"]:
+        data[name][:, 1] += 5.0
+    for name, value in DIAGNOSTIC.items():
+        data[name] = torch.full_like(data["DSWRFtoa"], value)
+    return BatchData.new_on_device(data=data, time=forcing.time, labels=None)
+
+
+def _learned_b(stepper) -> float:
+    return float(stepper.learned_corrector_values()["co2_heating/forcing_per_ln_co2"])
+
+
+def test_learned_co2_heating_is_trained_checkpointed_and_tracked_by_ema(
+    tmp_path: pathlib.Path,
+):
+    config = _stepper_config(
+        corrector=_energy_corrector(LEARNED_B),
+        corrector_forcing_names=["global_mean_co2"],
+    )
+    train_stepper = TrainStepperConfig(
+        loss=StepLossConfig(type="MSE")
+    ).get_train_stepper(config, _dataset_info())
+    stepper = train_stepper._stepper
+    # the network has no parameters; the coefficient is the trainable one
+    names = [name for name, _ in stepper.modules.named_parameters()]
+    assert names == ["1.co2_heating.forcing_per_ln_co2_raw"]
+    assert _learned_b(stepper) == pytest.approx(5.35)
+    ema = EMATracker(stepper.modules, decay=0.9)
+    optimization = OptimizationConfig(optimizer_type="Adam", lr=0.1).build(
+        stepper.modules, max_epochs=1
+    )
+    train_stepper.set_train()
+    output = train_stepper.train_on_batch(_train_batch([2 * CO2_REF]), optimization)
+    ema(stepper.modules)
+    # the gradient reached the coefficient through the corrector: one Adam
+    # step moves it by lr * coefficient_scale toward more heating
+    assert _learned_b(stepper) == pytest.approx(5.35 + 0.1 * 10.0, rel=1e-4)
+    assert float(output.metrics["corrector/co2_heating/forcing_per_ln_co2"]) == (
+        pytest.approx(_learned_b(stepper))
+    )
+    with ema.applied_params(stepper.modules):
+        assert 5.35 < _learned_b(stepper) < 6.35
+
+    path = tmp_path / "stepper.tar"
+    torch.save({"stepper": stepper.get_state()}, path)
+    reloaded = load_stepper(path)
+    assert _learned_b(reloaded) == pytest.approx(_learned_b(stepper))
+    _assert_doubling_adds_b_ln2(_implied_heating(reloaded, CO2), _learned_b(stepper))
+
+
+def test_fixed_co2_heating_adds_no_trainable_modules():
+    config = _stepper_config(
+        corrector=_energy_corrector({"reference_co2": CO2_REF}),
+        corrector_forcing_names=["global_mean_co2"],
+    )
+    stepper = config.get_stepper(_dataset_info())
+    assert len(stepper.modules) == 1
+    assert stepper.learned_corrector_values() == {}
+    assert "corrector" not in stepper.get_state()["step"]

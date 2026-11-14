@@ -4,6 +4,8 @@ from collections.abc import Mapping
 from typing import Any, Protocol, Self, final
 
 import dacite
+import torch
+from torch import nn
 
 from fme.core.corrector.output import CorrectorOutput, build_corrector_diagnostics
 from fme.core.corrector.state import CorrectorState
@@ -143,6 +145,19 @@ class CorrectorABC(abc.ABC):
     def load_state(self, state: dict[str, Any]) -> None:
         """Load corrector checkpoint state. Default implementation is a no-op."""
 
+    @property
+    def torch_modules(self) -> list[nn.Module]:
+        """Modules holding the corrector's trainable parameters, trained with
+        the step's network. The default is none.
+        """
+        return []
+
+    def learned_values(self) -> dict[str, torch.Tensor]:
+        """Current values of the corrector's trainable quantities, by name,
+        for logging. The default is none.
+        """
+        return {}
+
     @abc.abstractmethod
     def __call__(
         self,
@@ -235,6 +250,13 @@ class EpochScheduledCorrector(CorrectorABC):
     def set_epoch(self, epoch: int) -> None:
         self._corrector_disabled = epoch <= self._disabled_epochs
         self._wrapped.set_epoch(epoch)
+
+    @property
+    def torch_modules(self) -> list[nn.Module]:
+        return self._wrapped.torch_modules
+
+    def learned_values(self) -> dict[str, torch.Tensor]:
+        return self._wrapped.learned_values()
 
     def get_state(self) -> dict[str, Any]:
         state: dict[str, Any] = {}

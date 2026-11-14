@@ -1105,3 +1105,155 @@ def test_co2_heating_profile_must_add_energy():
 def test_co2_heating_rejects_a_degenerate_profile(profile: list[float]):
     with pytest.raises(ValueError, match="temperature_profile"):
         CO2HeatingConfig(CO2_REF, temperature_profile=profile)
+
+
+def _learned_co2_corrector(co2_heating: CO2HeatingConfig, ops, vertical_coord):
+    config = EnergyBudgetConfig(
+        "constant_temperature",
+        constant_unaccounted_heating=1.5,
+        co2_heating=co2_heating,
+    )
+    corrector = AtmosphereCorrectorConfig(total_energy_budget_correction=config)._build(
+        ops, vertical_coord, TIMESTEP
+    )
+    for module in corrector.torch_modules:
+        module.double()
+    return corrector
+
+
+def _implied_heating_of(corrector, co2: list[float]) -> torch.Tensor:
+    input_data, gen_data, forcing_data, vertical_coord, ops = _co2_heating_case(co2)
+    corrected = corrector(input_data, gen_data, forcing_data, None).corrected
+    gen = AtmosphereData(gen_data | corrected | forcing_data, vertical_coord)
+    input = AtmosphereData(input_data, vertical_coord)
+    energy_tendency = (
+        ops.area_weighted_mean(gen.total_energy_ace2_path)
+        - ops.area_weighted_mean(input.total_energy_ace2_path)
+    ) / TIMESTEP.total_seconds()
+    return energy_tendency - ops.area_weighted_mean(gen.net_energy_flux_into_atmosphere)
+
+
+def _learned_co2_case(co2_heating: CO2HeatingConfig, co2: list[float]):
+    _, _, _, vertical_coord, ops = _co2_heating_case(co2)
+    corrector = _learned_co2_corrector(co2_heating, ops, vertical_coord)
+    (module,) = corrector.torch_modules
+    return corrector, module.co2_heating
+
+
+def test_learned_co2_heating_starts_at_the_configured_heating():
+    co2 = [CO2_REF, 2 * CO2_REF]
+    fixed = _co2_corrected(
+        co2, CO2HeatingConfig(CO2_REF, temperature_profile=[-0.2, 1.0])
+    )
+    learned = CO2HeatingConfig(
+        CO2_REF,
+        temperature_profile=[-0.2, 1.0],
+        learn_forcing_per_ln_co2=True,
+        positive_forcing_per_ln_co2=True,
+        learn_temperature_profile=True,
+    )
+    corrector, _ = _learned_co2_case(learned, co2)
+    input_data, gen_data, forcing_data, _, _ = _co2_heating_case(co2)
+    corrected = corrector(input_data, gen_data, forcing_data, None).corrected
+    for name in LEVELS:
+        torch.testing.assert_close(corrected[name] - gen_data[name], fixed[name])
+
+
+def test_learned_co2_profile_keeps_the_column_energy_change_and_gets_gradients():
+    co2 = [CO2_REF, 2 * CO2_REF, 0.7 * CO2_REF]
+    learned = CO2HeatingConfig(
+        CO2_REF,
+        temperature_profile=[-0.2, 1.0],
+        learn_forcing_per_ln_co2=True,
+        learn_temperature_profile=True,
+    )
+    corrector, parameters = _learned_co2_case(learned, co2)
+    with torch.no_grad():
+        parameters.forcing_per_ln_co2_raw.fill_(2.0)
+        parameters.temperature_profile_raw.copy_(torch.tensor([0.3, -0.4]))
+    heating = _implied_heating_of(corrector, co2)
+    expected = 1.5 + 7.35 * torch.log(torch.tensor(co2, dtype=torch.float64) / CO2_REF)
+    torch.testing.assert_close(heating, expected, atol=1e-6, rtol=0)
+    input_data, gen_data, forcing_data, _, _ = _co2_heating_case(co2)
+    corrected = corrector(input_data, gen_data, forcing_data, None).corrected
+    corrected["air_temperature_0"].sum().backward()
+    assert parameters.forcing_per_ln_co2_raw.grad.abs() > 0
+    assert torch.all(parameters.temperature_profile_raw.grad.abs() > 0)
+
+
+def test_learned_co2_profile_floor_keeps_the_correction_finite():
+    learned = CO2HeatingConfig(
+        CO2_REF, temperature_profile=[-0.2, 1.0], learn_temperature_profile=True
+    )
+    corrector, parameters = _learned_co2_case(learned, [2 * CO2_REF])
+    with torch.no_grad():
+        # a profile that removes energy from the column overall
+        parameters.temperature_profile_raw.copy_(torch.tensor([-5.0, -1.0]))
+    input_data, gen_data, forcing_data, _, _ = _co2_heating_case([2 * CO2_REF])
+    corrected = corrector(input_data, gen_data, forcing_data, None).corrected
+    for name in LEVELS:
+        assert torch.all(torch.isfinite(corrected[name]))
+
+
+def test_positive_learned_co2_coefficient_stays_positive():
+    learned = CO2HeatingConfig(
+        CO2_REF, learn_forcing_per_ln_co2=True, positive_forcing_per_ln_co2=True
+    )
+    _, parameters = _learned_co2_case(learned, [2 * CO2_REF])
+    assert float(parameters.forcing_per_ln_co2().detach()) == pytest.approx(5.35)
+    with torch.no_grad():
+        parameters.forcing_per_ln_co2_raw.fill_(-100.0)
+    assert 0.0 <= float(parameters.forcing_per_ln_co2().detach()) < 1e-6
+
+
+def test_learned_co2_corrector_state_round_trip():
+    learned = CO2HeatingConfig(
+        CO2_REF,
+        temperature_profile=[-0.2, 1.0],
+        learn_forcing_per_ln_co2=True,
+        learn_temperature_profile=True,
+    )
+    corrector, parameters = _learned_co2_case(learned, [2 * CO2_REF])
+    with torch.no_grad():
+        parameters.forcing_per_ln_co2_raw.fill_(0.5)
+        parameters.temperature_profile_raw.fill_(0.1)
+    state = corrector.get_state()
+    other, other_parameters = _learned_co2_case(learned, [2 * CO2_REF])
+    other.load_state(state)
+    assert other.learned_values().keys() == corrector.learned_values().keys()
+    for name, value in corrector.learned_values().items():
+        torch.testing.assert_close(other.learned_values()[name], value)
+    assert set(corrector.learned_values()) == {
+        "co2_heating/forcing_per_ln_co2",
+        "co2_heating/temperature_profile_0",
+        "co2_heating/temperature_profile_1",
+    }
+
+
+def test_fixed_co2_heating_has_no_learned_state():
+    _, _, _, vertical_coord, ops = _co2_heating_case([CO2_REF])
+    corrector = _learned_co2_corrector(CO2HeatingConfig(CO2_REF), ops, vertical_coord)
+    assert corrector.torch_modules == []
+    assert corrector.get_state() == {}
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"positive_forcing_per_ln_co2": True}, "requires learn_forcing"),
+        (
+            {
+                "learn_forcing_per_ln_co2": True,
+                "positive_forcing_per_ln_co2": True,
+                "forcing_per_ln_co2": -1.0,
+            },
+            "positive forcing_per_ln_co2",
+        ),
+        ({"learn_temperature_profile": True}, "requires temperature_profile"),
+        ({"coefficient_scale": 0.0}, "coefficient_scale"),
+        ({"profile_scale": float("nan")}, "profile_scale"),
+    ],
+)
+def test_learned_co2_heating_config_is_validated(kwargs: dict, match: str):
+    with pytest.raises(ValueError, match=match):
+        CO2HeatingConfig(CO2_REF, **kwargs)

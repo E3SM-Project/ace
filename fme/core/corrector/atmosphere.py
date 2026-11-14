@@ -1,10 +1,12 @@
 import dataclasses
 import datetime
+import logging
 import math
 from collections.abc import Callable, Mapping
 from typing import Any, Literal, Protocol
 
 import torch
+from torch import nn
 
 import fme
 from fme.core.atmosphere_data import (
@@ -70,12 +72,33 @@ class CO2HeatingConfig:
         temperature_profile: Optional relative temperature change of each
             vertical level, top first, that distributes the CO2 heating.
             Defaults to None (the CO2 heating is vertically uniform).
+        learn_forcing_per_ln_co2: If True, ``forcing_per_ln_co2`` is only the
+            initial value of a trainable coefficient, optimized, checkpointed
+            and averaged by the EMA with the network weights.
+        positive_forcing_per_ln_co2: If True, keep the trainable coefficient
+            positive with a softplus (``forcing_per_ln_co2`` must then be
+            positive).
+        learn_temperature_profile: If True, ``temperature_profile`` (which
+            must be given) is only the initial value of trainable weights. The
+            heating still changes the column energy by ``H_co2``; to keep the
+            normalization finite, the energy-weighted sum of the weights is
+            floored at a tenth of the energy-weighted sum of their magnitudes.
+        coefficient_scale: Change of the trainable coefficient (in W/m**2, or
+            of its softplus argument) per unit change of its raw parameter.
+            With Adam, the coefficient moves by up to about the learning rate
+            times this per step.
+        profile_scale: The same for each trainable profile weight.
     """
 
     reference_co2: float
     forcing_per_ln_co2: float = 5.35
     name: str = "global_mean_co2"
     temperature_profile: list[float] | None = None
+    learn_forcing_per_ln_co2: bool = False
+    positive_forcing_per_ln_co2: bool = False
+    learn_temperature_profile: bool = False
+    coefficient_scale: float = 1.0
+    profile_scale: float = 1.0
 
     def __post_init__(self):
         if not (math.isfinite(self.reference_co2) and self.reference_co2 > 0):
@@ -94,18 +117,114 @@ class CO2HeatingConfig:
                 "temperature_profile must be finite and not all zero, got "
                 f"{self.temperature_profile}"
             )
+        if self.positive_forcing_per_ln_co2 and not self.learn_forcing_per_ln_co2:
+            raise ValueError(
+                "positive_forcing_per_ln_co2 requires learn_forcing_per_ln_co2"
+            )
+        if self.positive_forcing_per_ln_co2 and not self.forcing_per_ln_co2 > 0:
+            raise ValueError(
+                "positive_forcing_per_ln_co2 requires a positive "
+                f"forcing_per_ln_co2, got {self.forcing_per_ln_co2}"
+            )
+        if self.learn_temperature_profile and self.temperature_profile is None:
+            raise ValueError("learn_temperature_profile requires temperature_profile")
+        for name in ("coefficient_scale", "profile_scale"):
+            value = getattr(self, name)
+            if not (math.isfinite(value) and value > 0):
+                raise ValueError(f"{name} must be positive and finite, got {value}")
+
+    @property
+    def is_learned(self) -> bool:
+        return self.learn_forcing_per_ln_co2 or self.learn_temperature_profile
 
     def heating(
-        self, forcing_data: TensorMapping, area_weighted_mean: AreaWeightedMean
+        self,
+        forcing_data: TensorMapping,
+        area_weighted_mean: AreaWeightedMean,
+        forcing_per_ln_co2: float | torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """The CO2 heating in W/m**2, with singleton horizontal dimensions."""
+        """The CO2 heating in W/m**2, with singleton horizontal dimensions.
+
+        ``forcing_per_ln_co2`` overrides the configured coefficient (e.g. with
+        a trainable one).
+        """
         if self.name not in forcing_data:
             raise ValueError(
                 f"CO2 heating needs the forcing '{self.name}' in the corrector's "
                 "forcing data; add it to the step's corrector_forcing_names."
             )
+        if forcing_per_ln_co2 is None:
+            forcing_per_ln_co2 = self.forcing_per_ln_co2
         co2 = area_weighted_mean(forcing_data[self.name], keepdim=True)
-        return self.forcing_per_ln_co2 * torch.log(co2 / self.reference_co2)
+        return forcing_per_ln_co2 * torch.log(co2 / self.reference_co2)
+
+
+def _inverse_softplus(x: float) -> float:
+    return x + math.log(-math.expm1(-x))
+
+
+class CO2HeatingParameters(nn.Module):
+    """The CO2 heating's coefficient and temperature profile, as trainable
+    parameters where ``CO2HeatingConfig`` asks for them and as the configured
+    constants otherwise.
+
+    The raw parameters start at zero, so the initial values are the
+    configured ones.
+    """
+
+    def __init__(self, config: CO2HeatingConfig):
+        super().__init__()
+        self._config = config
+        if config.learn_forcing_per_ln_co2:
+            self.forcing_per_ln_co2_raw = nn.Parameter(torch.zeros(()))
+        if config.learn_temperature_profile:
+            assert config.temperature_profile is not None
+            self.register_buffer(
+                "_initial_profile",
+                torch.tensor(config.temperature_profile),
+                persistent=False,
+            )
+            self.temperature_profile_raw = nn.Parameter(
+                torch.zeros(len(config.temperature_profile))
+            )
+
+    def forcing_per_ln_co2(self) -> float | torch.Tensor:
+        if not self._config.learn_forcing_per_ln_co2:
+            return self._config.forcing_per_ln_co2
+        return self._learned_forcing_per_ln_co2()
+
+    def temperature_profile(self) -> list[float] | torch.Tensor | None:
+        if not self._config.learn_temperature_profile:
+            return self._config.temperature_profile
+        return self._learned_temperature_profile()
+
+    def _learned_forcing_per_ln_co2(self) -> torch.Tensor:
+        config = self._config
+        delta = config.coefficient_scale * self.forcing_per_ln_co2_raw
+        if config.positive_forcing_per_ln_co2:
+            return nn.functional.softplus(
+                _inverse_softplus(config.forcing_per_ln_co2) + delta
+            )
+        return config.forcing_per_ln_co2 + delta
+
+    def _learned_temperature_profile(self) -> torch.Tensor:
+        return (
+            self._initial_profile
+            + self._config.profile_scale * self.temperature_profile_raw
+        )
+
+    def learned_values(self) -> dict[str, torch.Tensor]:
+        """The current values of the trainable quantities, by name."""
+        result: dict[str, torch.Tensor] = {}
+        if self._config.learn_forcing_per_ln_co2:
+            result["co2_heating/forcing_per_ln_co2"] = (
+                self._learned_forcing_per_ln_co2().detach()
+            )
+        if self._config.learn_temperature_profile:
+            profile = self._learned_temperature_profile().detach()
+            for k, w in enumerate(profile):
+                result[f"co2_heating/temperature_profile_{k}"] = w
+        return result
 
 
 @dataclasses.dataclass
@@ -275,7 +394,12 @@ class TotalEnergyBudgetCorrection:
     unaccounted_heating: float
     surface_upward_sw_from_net: bool = False
     co2_heating: CO2HeatingConfig | None = None
+    co2_parameters: CO2HeatingParameters | None = None
     _profile_checked: bool = dataclasses.field(default=False, init=False)
+
+    def __post_init__(self):
+        if self.co2_heating is not None and self.co2_parameters is None:
+            self.co2_parameters = CO2HeatingParameters(self.co2_heating)
 
     def __call__(
         self,
@@ -297,17 +421,23 @@ class TotalEnergyBudgetCorrection:
         unaccounted_heating: float | torch.Tensor = self.unaccounted_heating
         profiled_heating: _ProfiledHeating | None = None
         if self.co2_heating is not None:
+            assert self.co2_parameters is not None  # set in __post_init__
             co2_heating = self.co2_heating.heating(
-                forcing_data, self.area_weighted_mean
+                forcing_data,
+                self.area_weighted_mean,
+                self.co2_parameters.forcing_per_ln_co2(),
             )
-            if self.co2_heating.temperature_profile is None:
+            temperature_profile = self.co2_parameters.temperature_profile()
+            if temperature_profile is None:
                 unaccounted_heating = unaccounted_heating + co2_heating
             else:
                 profiled_heating = _ProfiledHeating(
                     co2_heating,
-                    self.co2_heating.temperature_profile,
-                    # checking syncs the device, so only check the first call
+                    temperature_profile,
+                    # checking syncs the device, so only check the first call;
+                    # a trainable profile is floored instead of checked
                     check=not self._profile_checked,
+                    floor=self.co2_heating.learn_temperature_profile,
                 )
                 self._profile_checked = True
         corrected = _force_conserve_total_energy(
@@ -495,7 +625,14 @@ class AtmosphereCorrectorConfig(CorrectorConfigABC):
                     clip_frozen_precipitation=self.clip_frozen_precipitation,
                 )
             )
+        learnable = nn.ModuleDict()
         if self.total_energy_budget_correction is not None:
+            co2_heating = self.total_energy_budget_correction.co2_heating
+            co2_parameters = None
+            if co2_heating is not None:
+                co2_parameters = CO2HeatingParameters(co2_heating).to(fme.get_device())
+                if co2_heating.is_learned:
+                    learnable["co2_heating"] = co2_parameters
             corrections.append(
                 TotalEnergyBudgetCorrection(
                     area_weighted_mean,
@@ -504,14 +641,64 @@ class AtmosphereCorrectorConfig(CorrectorConfigABC):
                     self.total_energy_budget_correction.method,
                     self.total_energy_budget_correction.constant_unaccounted_heating,
                     self.total_energy_budget_correction.surface_upward_sw_from_net,
-                    self.total_energy_budget_correction.co2_heating,
+                    co2_heating,
+                    co2_parameters,
                 )
             )
-        return AtmosphereCorrector(corrections)
+        return AtmosphereCorrector(corrections, learnable)
 
 
 class AtmosphereCorrector(CorrectionSequence):
-    pass
+    """The atmosphere corrections, with the trainable parameters some of them
+    hold (e.g. a learned CO2 heating coefficient).
+
+    The parameters are exposed as ``torch_modules`` so the step trains them
+    with its network, and they are saved in and loaded from the corrector
+    state.
+    """
+
+    def __init__(
+        self, corrections: list[Correction], learnable: nn.ModuleDict | None = None
+    ):
+        super().__init__(corrections)
+        self._learnable = learnable if learnable is not None else nn.ModuleDict()
+
+    @property
+    def torch_modules(self) -> list[nn.Module]:
+        if len(list(self._learnable.parameters())) == 0:
+            return []
+        return [self._learnable]
+
+    def learned_values(self) -> dict[str, torch.Tensor]:
+        result: dict[str, torch.Tensor] = {}
+        for module in self._learnable.values():
+            result.update(module.learned_values())
+        return result
+
+    def set_epoch(self, epoch: int) -> None:
+        values = self.learned_values()
+        if len(values) > 0:
+            formatted = ", ".join(f"{k}={float(v):.5g}" for k, v in values.items())
+            logging.info(
+                f"Learned corrector parameters at the start of epoch {epoch}: "
+                f"{formatted}"
+            )
+
+    def get_state(self) -> dict[str, Any]:
+        if len(self.torch_modules) == 0:
+            return {}
+        return {"learnable": self._learnable.state_dict()}
+
+    def load_state(self, state: dict[str, Any]) -> None:
+        if len(self.torch_modules) == 0:
+            return
+        if "learnable" not in state:
+            logging.warning(
+                "The corrector state has no learned parameters; keeping their "
+                "configured initial values."
+            )
+            return
+        self._learnable.load_state_dict(state["learnable"])
 
 
 def _seed_global_dry_air_mass(
@@ -728,8 +915,9 @@ class _ProfiledHeating:
     """
 
     heating: torch.Tensor
-    temperature_profile: list[float]
+    temperature_profile: list[float] | torch.Tensor
     check: bool = True
+    floor: bool = False
 
 
 def _force_conserve_total_energy(
@@ -813,7 +1001,8 @@ def _force_conserve_total_energy(
         area_weighted_mean,
         profiled_energy,
         profiled_heating.temperature_profile,
-        check=profiled_heating.check,
+        check=profiled_heating.check and not profiled_heating.floor,
+        floor=profiled_heating.floor,
     )
     return {
         name: gen.data[name] + temperature_correction + profile_correction[..., k]
@@ -826,14 +1015,17 @@ def _profiled_temperature_correction(
     vertical_coordinate: HasAtmosphereVerticalIntegral,
     area_weighted_mean: AreaWeightedMean,
     energy: torch.Tensor,
-    temperature_profile: list[float],
+    temperature_profile: list[float] | torch.Tensor,
     check: bool = True,
+    floor: bool = False,
 ) -> torch.Tensor:
     """The horizontally uniform temperature change ``a * w_k`` of each level
     that changes the global-mean column energy by ``energy`` (J/m**2).
 
     With ``check``, raise if the profile does not warm the column overall
-    (this synchronizes the device).
+    (this synchronizes the device). With ``floor``, the column energy per unit
+    amplitude is floored at a tenth of its value for the weights' magnitudes,
+    which keeps the amplitude finite for any weights (e.g. trainable ones).
 
     Returns:
         A tensor with singleton horizontal dimensions and the levels last.
@@ -844,12 +1036,17 @@ def _profiled_temperature_correction(
             f"temperature_profile has {len(temperature_profile)} weights, but "
             f"there are {sensitivity.shape[-1]} vertical levels"
         )
-    weights = torch.tensor(
+    weights = torch.as_tensor(
         temperature_profile, dtype=sensitivity.dtype, device=sensitivity.device
     )
     energy_per_amplitude = area_weighted_mean(
         (sensitivity * weights).sum(dim=-1), keepdim=True
     )
+    if floor:
+        gross = area_weighted_mean(
+            (sensitivity * weights.abs()).sum(dim=-1), keepdim=True
+        )
+        energy_per_amplitude = torch.maximum(energy_per_amplitude, 0.1 * gross)
     if check and not bool(torch.all(energy_per_amplitude > 0)):
         raise ValueError(
             "temperature_profile must warm the column overall (a positive "

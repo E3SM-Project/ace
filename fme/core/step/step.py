@@ -426,6 +426,12 @@ class StepABC(abc.ABC):
         """
         pass
 
+    def learned_corrector_values(self) -> dict[str, torch.Tensor]:
+        """Current values of trainable corrector quantities, by name, for
+        logging. The default is none.
+        """
+        return {}
+
     @abc.abstractmethod
     def step(
         self: SelfType,

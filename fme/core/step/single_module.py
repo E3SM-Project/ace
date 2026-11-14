@@ -487,6 +487,14 @@ class SingleModuleStep(StepABC):
         else:
             self.secondary_decoder = NoSecondaryDecoder()
 
+        # set before init_weights, since self.modules includes the corrector's
+        self._corrector = corrector
+        for corrector_module in corrector.torch_modules:
+            for parameter in corrector_module.parameters():
+                # these parameters are not in the network's DDP wrapper
+                parameter.register_post_accumulate_grad_hook(
+                    _average_gradient_across_ranks
+                )
         init_weights(self.modules)
         self._img_shape = dataset_info.img_shape
         self._config = config
@@ -496,7 +504,6 @@ class SingleModuleStep(StepABC):
         self.secondary_decoder = self.secondary_decoder.wrap_module(dist.wrap_module)
         self._timestep = dataset_info.timestep
 
-        self._corrector = corrector
         self.in_names = config.in_names
         self.out_names = config.out_names
 
@@ -541,7 +548,11 @@ class SingleModuleStep(StepABC):
         """
         modules = [self.module.torch_module]
         modules.extend(self.secondary_decoder.torch_modules)
+        modules.extend(self._corrector.torch_modules)
         return nn.ModuleList(modules)
+
+    def learned_corrector_values(self) -> dict[str, torch.Tensor]:
+        return self._corrector.learned_values()
 
     def step(
         self,
@@ -672,6 +683,19 @@ class SingleModuleStep(StepABC):
         if "secondary_decoder" in state:
             self.secondary_decoder.load_module_state(state["secondary_decoder"])
         self._corrector.load_state(state.get("corrector", {}))
+
+
+def _average_gradient_across_ranks(parameter: torch.Tensor) -> None:
+    """Average a parameter's accumulated gradient over the data-parallel
+    ranks, as DistributedDataParallel does for the network's parameters.
+
+    Registered as a post-accumulate-grad hook, so it runs once per backward
+    pass on every rank; averaging an already averaged part of the gradient
+    leaves it unchanged, so gradient accumulation stays correct.
+    """
+    dist = Distributed.get_instance()
+    if parameter.grad is not None and dist.is_distributed():
+        dist.reduce_mean(parameter.grad)
 
 
 def _raise_input_nan_error(input_norm: TensorMapping) -> None:

@@ -1269,6 +1269,10 @@ class Stepper:
     def normalizer(self) -> StandardNormalizer:
         return self._step_obj.normalizer
 
+    def learned_corrector_values(self) -> dict[str, torch.Tensor]:
+        """Current values of trainable corrector quantities, by name."""
+        return self._step_obj.learned_corrector_values()
+
     def step(
         self,
         args: StepArgs,
@@ -1999,6 +2003,8 @@ class TrainStepper(
             optimization.accumulate_loss(regularizer_loss)
         metrics["loss"] = optimization.get_accumulated_loss().detach()
         optimization.step_weights()
+        for name, value in self._stepper.learned_corrector_values().items():
+            metrics[f"corrector/{name}"] = value
 
         gen_data = process_ensemble_prediction_generator_list(output_list)
 
