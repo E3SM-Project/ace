@@ -380,6 +380,266 @@ class LearnedFluxForcing:
 
 
 @dataclasses.dataclass
+class AerosolRadiativeTermConfig:
+    """An insolation-scaled aerosol shortwave effect with a physically fixed
+    partition between the top of the atmosphere and the surface.
+
+    With ``S`` the insolation (forcing ``insolation_name`` at the step's output
+    time) and ``x`` a transform of the forcing ``name`` (e.g. an aerosol burden
+    or optical depth, cell by cell), the effect is, for each mode:
+
+    - ``scattering``: ``dFSUTOA = +c S x``, ``dFSNS = dFSDS = -c S x``: reflected
+      sunlight, the column's absorbed shortwave unchanged.
+    - ``scattering_split``: ``dFSUTOA = +c S x``, ``dFSNS = dFSDS = -c_s S x``,
+      with separate TOA and surface coefficients.
+    - ``absorbing``: ``dFSNS = dFSDS = -c S x`` and no TOA change: the column
+      absorbs what the surface loses (the energy-budget correction then heats
+      the atmosphere).
+
+    The coefficients are dimensionless (a reflectance or absorptance per unit
+    of ``x``) and positive (softplus), optionally learned. They start at the
+    configured values. With ``latitude_modes`` = K > 0 each coefficient is
+    multiplied by ``exp(sum_k phi_k P_k(sin(lat)))`` (Legendre polynomials,
+    k = 1..K, learned ``phi_k`` starting at zero), a smooth regional pattern.
+
+    ``x = (field - reference) / scale`` (``linear``) or ``x = log((field +
+    log_offset) / (reference + log_offset))`` (``log``, e.g. a Twomey-like
+    cloud-brightening term ``log(1 + burden / b0)`` with ``log_offset = b0`` and
+    ``reference = 0``). With ``reference_path``, the reference is a per-cell map
+    (the variable ``name`` of that NetCDF file, dims lat and lon) instead of
+    the scalar ``reference``, so ``x`` is an anomaly from e.g. a base period.
+
+    Parameters:
+        name: The forcing variable (an input of the step, e.g. one of its
+            ``corrector_forcing_names``).
+        mode: ``scattering``, ``scattering_split`` or ``absorbing``.
+        initial_coefficient: Initial ``c`` (TOA coefficient for the scattering
+            modes, surface coefficient for ``absorbing``). Must be positive.
+        initial_surface_coefficient: Initial ``c_s`` (``scattering_split``
+            only); defaults to ``initial_coefficient``.
+        learn: Whether the coefficients (and latitude modes) are trained.
+        coefficient_scale: Change of a coefficient's softplus argument (and of
+            each ``phi_k``) per unit change of its raw parameter.
+        latitude_modes: Number of Legendre modes in the latitude pattern.
+        transform: ``linear`` or ``log``.
+        reference: Scalar reference of the field.
+        reference_path: NetCDF file with a per-cell reference map.
+        scale: Field units per unit of ``x`` (``linear`` only).
+        log_offset: Offset in the ``log`` transform.
+        insolation_name: The insolation forcing.
+        toa_upward_name: Predicted TOA upward shortwave.
+        surface_net_name: Predicted net surface shortwave.
+        surface_downward_name: Predicted downward surface shortwave.
+    """
+
+    name: str
+    mode: Literal["scattering", "scattering_split", "absorbing"]
+    initial_coefficient: float = 0.01
+    initial_surface_coefficient: float | None = None
+    learn: bool = True
+    coefficient_scale: float = 1.0
+    latitude_modes: int = 0
+    transform: Literal["linear", "log"] = "linear"
+    reference: float = 0.0
+    reference_path: str | None = None
+    scale: float = 1.0
+    log_offset: float = 0.0
+    insolation_name: str = "SOLIN"
+    toa_upward_name: str = "FSUTOA"
+    surface_net_name: str = "FSNS"
+    surface_downward_name: str = "FSDS"
+
+    def __post_init__(self):
+        coefficients = [self.initial_coefficient]
+        if self.initial_surface_coefficient is not None:
+            if self.mode != "scattering_split":
+                raise ValueError(
+                    "initial_surface_coefficient is only used by scattering_split"
+                )
+            coefficients.append(self.initial_surface_coefficient)
+        for value in coefficients:
+            if not (math.isfinite(value) and value > 0):
+                raise ValueError(f"initial coefficients must be positive, got {value}")
+        for name in ("coefficient_scale", "scale"):
+            value = getattr(self, name)
+            if not (math.isfinite(value) and value > 0):
+                raise ValueError(f"{name} must be positive and finite, got {value}")
+        if self.latitude_modes < 0:
+            raise ValueError(f"latitude_modes must be >= 0, got {self.latitude_modes}")
+        if (
+            self.transform == "log"
+            and self.reference_path is None
+            and not self.reference + self.log_offset > 0
+        ):
+            raise ValueError(
+                "the log transform requires reference + log_offset > 0, got "
+                f"{self.reference} + {self.log_offset}"
+            )
+
+    @property
+    def n_coefficients(self) -> int:
+        return 2 if self.mode == "scattering_split" else 1
+
+    @property
+    def output_names(self) -> list[str]:
+        names = [self.surface_net_name, self.surface_downward_name]
+        if self.mode != "absorbing":
+            names.append(self.toa_upward_name)
+        return names
+
+
+def _legendre(mu: torch.Tensor, n_modes: int) -> torch.Tensor:
+    """Legendre polynomials P_1..P_n of mu, stacked last."""
+    polys = [torch.ones_like(mu), mu]
+    for k in range(1, n_modes):
+        polys.append(((2 * k + 1) * mu * polys[k] - k * polys[k - 1]) / (k + 1))
+    return torch.stack(polys[1 : n_modes + 1], dim=-1)
+
+
+class AerosolRadiativeParameters(nn.Module):
+    """Positive coefficients (and latitude patterns) of the aerosol terms."""
+
+    def __init__(
+        self,
+        terms: list[AerosolRadiativeTermConfig],
+        latitudes: torch.Tensor | None = None,
+    ):
+        super().__init__()
+        self._terms = terms
+        initial = []
+        for term in terms:
+            values = [term.initial_coefficient]
+            if term.mode == "scattering_split":
+                values.append(
+                    term.initial_surface_coefficient
+                    if term.initial_surface_coefficient is not None
+                    else term.initial_coefficient
+                )
+            initial.append(torch.tensor([_inverse_softplus(v) for v in values]))
+        for i, (term, init) in enumerate(zip(terms, initial)):
+            self.register_buffer(f"_initial_{i}", init, persistent=False)
+            if term.learn:
+                self.register_parameter(
+                    f"raw_{i}", nn.Parameter(torch.zeros(term.n_coefficients))
+                )
+                if term.latitude_modes > 0:
+                    self.register_parameter(
+                        f"phi_{i}", nn.Parameter(torch.zeros(term.latitude_modes))
+                    )
+        max_modes = max((t.latitude_modes for t in terms), default=0)
+        if max_modes > 0:
+            if latitudes is None:
+                raise ValueError("latitude_modes need the grid latitudes")
+            mu = torch.sin(torch.deg2rad(latitudes.to(torch.float32)))
+            self.register_buffer(
+                "_legendre", _legendre(mu, max_modes), persistent=False
+            )
+
+    def coefficients(self, i: int) -> torch.Tensor:
+        """The term's coefficients, shape [n_coefficients]."""
+        term = self._terms[i]
+        argument = getattr(self, f"_initial_{i}")
+        if term.learn:
+            argument = argument + term.coefficient_scale * getattr(self, f"raw_{i}")
+        return nn.functional.softplus(argument)
+
+    def pattern(self, i: int) -> torch.Tensor | None:
+        """The latitude multiplier, shape [n_lat, 1], or None."""
+        term = self._terms[i]
+        if term.latitude_modes == 0 or not term.learn:
+            return None
+        phi = term.coefficient_scale * getattr(self, f"phi_{i}")
+        exponent = self._legendre[:, : term.latitude_modes] @ phi
+        return torch.exp(exponent).unsqueeze(-1)
+
+    def learned_values(self) -> dict[str, torch.Tensor]:
+        result: dict[str, torch.Tensor] = {}
+        for i, term in enumerate(self._terms):
+            if not term.learn:
+                continue
+            c = self.coefficients(i).detach()
+            result[f"aerosol/{term.name}/{term.mode}/c"] = c[0]
+            if term.n_coefficients == 2:
+                result[f"aerosol/{term.name}/{term.mode}/c_surface"] = c[1]
+            if term.latitude_modes > 0:
+                phi = term.coefficient_scale * getattr(self, f"phi_{i}").detach()
+                for k, value in enumerate(phi):
+                    result[f"aerosol/{term.name}/{term.mode}/phi_{k + 1}"] = value
+        return result
+
+
+@dataclasses.dataclass
+class AerosolRadiativeForcing:
+    """Correction that adds the insolation-scaled aerosol shortwave effects."""
+
+    terms: list[AerosolRadiativeTermConfig]
+    parameters: AerosolRadiativeParameters
+    references: list[float | torch.Tensor]
+
+    def __call__(
+        self,
+        input_data: TensorMapping,
+        gen_data: TensorMapping,
+        forcing_data: TensorMapping,
+        corrector_state: CorrectorState | None,
+    ) -> tuple[TensorDict, CorrectorState | None]:
+        """
+        Returns:
+            A tuple whose ``TensorDict`` contains only the perturbed outputs.
+        """
+        modified: TensorDict = {}
+
+        def add(name: str, delta: torch.Tensor):
+            if name not in gen_data:
+                raise ValueError(
+                    f"The aerosol forcing output '{name}' is not predicted."
+                )
+            modified[name] = modified.get(name, gen_data[name]) + delta
+
+        for i, term in enumerate(self.terms):
+            for needed in (term.name, term.insolation_name):
+                if needed not in forcing_data:
+                    raise ValueError(
+                        f"The aerosol forcing needs '{needed}' in the corrector's "
+                        "forcing data; add it to the step's corrector_forcing_names."
+                    )
+            field = forcing_data[term.name]
+            reference = self.references[i]
+            if term.transform == "log":
+                x = torch.log((field + term.log_offset) / (reference + term.log_offset))
+            else:
+                x = (field - reference) / term.scale
+            sx = forcing_data[term.insolation_name] * x
+            pattern = self.parameters.pattern(i)
+            if pattern is not None:
+                sx = sx * pattern
+            c = self.parameters.coefficients(i)
+            surface = c[-1] if term.mode == "scattering_split" else c[0]
+            add(term.surface_net_name, -surface * sx)
+            add(term.surface_downward_name, -surface * sx)
+            if term.mode != "absorbing":
+                add(term.toa_upward_name, c[0] * sx)
+        return modified, corrector_state
+
+
+def _load_reference_map(term: AerosolRadiativeTermConfig) -> float | torch.Tensor:
+    if term.reference_path is None:
+        return term.reference
+    import xarray as xr
+
+    with xr.open_dataset(term.reference_path) as ds:
+        values = ds[term.name].values
+    if values.ndim != 2:
+        raise ValueError(
+            f"reference map {term.name} in {term.reference_path} must be 2D (lat, lon)"
+        )
+    reference = torch.as_tensor(values, dtype=torch.float32, device=fme.get_device())
+    if term.transform == "log" and not bool(torch.all(reference + term.log_offset > 0)):
+        raise ValueError("the log transform requires reference + log_offset > 0")
+    return reference
+
+
+@dataclasses.dataclass
 class ConserveDryAir:
     """Correction that pins the global-mean dry-air mass to its IC value.
 
@@ -683,6 +943,10 @@ class AtmosphereCorrectorConfig(CorrectorConfigABC):
         learned_flux_forcing: Learned local flux forcings (see
             ``LearnedFluxForcingConfig``), applied before every other
             correction. Defaults to none.
+        aerosol_radiative_forcing: Insolation-scaled aerosol shortwave terms
+            with a fixed TOA/surface partition (see
+            ``AerosolRadiativeTermConfig``), applied after the learned flux
+            forcings and before every other correction. Defaults to none.
     """
 
     @classmethod
@@ -707,15 +971,22 @@ class AtmosphereCorrectorConfig(CorrectorConfigABC):
     learned_flux_forcing: list[LearnedFluxForcingConfig] = dataclasses.field(
         default_factory=list
     )
+    aerosol_radiative_forcing: list[AerosolRadiativeTermConfig] = dataclasses.field(
+        default_factory=list
+    )
 
     def _get_corrector(
         self,
         dataset_info: DatasetInfo,
     ) -> "AtmosphereCorrector":
+        latitudes = None
+        if any(t.latitude_modes > 0 for t in self.aerosol_radiative_forcing):
+            latitudes = dataset_info.lat_1d
         return self._build(
             dataset_info.gridded_operations,
             dataset_info.atmosphere_vertical_coordinate,
             dataset_info.timestep,
+            latitudes=latitudes,
         )
 
     def _build(
@@ -723,6 +994,7 @@ class AtmosphereCorrectorConfig(CorrectorConfigABC):
         gridded_operations: GriddedOperations,
         vertical_coordinate: HasAtmosphereVerticalIntegral | None,
         timestep: datetime.timedelta,
+        latitudes: torch.Tensor | None = None,
     ) -> "AtmosphereCorrector":
         area_weighted_mean = gridded_operations.area_weighted_mean
         timestep_seconds = timestep.total_seconds()
@@ -736,6 +1008,19 @@ class AtmosphereCorrectorConfig(CorrectorConfigABC):
             learnable["flux_forcing"] = flux_parameters
             corrections.append(
                 LearnedFluxForcing(self.learned_flux_forcing, flux_parameters)
+            )
+        if len(self.aerosol_radiative_forcing) > 0:
+            terms = self.aerosol_radiative_forcing
+            aerosol_parameters = AerosolRadiativeParameters(terms, latitudes).to(
+                fme.get_device()
+            )
+            learnable["aerosol_radiative_forcing"] = aerosol_parameters
+            corrections.append(
+                AerosolRadiativeForcing(
+                    terms,
+                    aerosol_parameters,
+                    [_load_reference_map(term) for term in terms],
+                )
             )
         if len(self.force_positive_names) > 0:
             # do this step before imposing other conservation correctors, since

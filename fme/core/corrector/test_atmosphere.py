@@ -1,11 +1,13 @@
 import dataclasses
 import datetime
 from collections.abc import Callable
+from typing import Any, Literal
 
 import dacite
 import numpy as np
 import pytest
 import torch
+import xarray as xr
 
 from fme.core import AtmosphereData, metrics
 from fme.core.coordinates import HybridSigmaPressureCoordinate
@@ -14,6 +16,7 @@ from fme.core.gridded_ops import GriddedOperations, HEALPixOperations, LatLonOpe
 from fme.core.typing_ import TensorMapping
 
 from .atmosphere import (
+    AerosolRadiativeTermConfig,
     AtmosphereCorrectorConfig,
     CO2HeatingConfig,
     EnergyBudgetConfig,
@@ -754,6 +757,17 @@ def _build_full_atmosphere_corrector(tensor_shape):
         learned_flux_forcing=[
             LearnedFluxForcingConfig("HGTsfc", ["USWRFtoa"], reference=500.0)
         ],
+        aerosol_radiative_forcing=[
+            AerosolRadiativeTermConfig(
+                "HGTsfc",
+                "scattering",
+                reference=500.0,
+                insolation_name="DSWRFtoa",
+                toa_upward_name="USWRFtoa",
+                surface_net_name="USWRFsfc",
+                surface_downward_name="DSWRFsfc",
+            )
+        ],
     )
     input_data, gen_data, forcing_data, vertical_coord = _get_corrector_test_input(
         tensor_shape
@@ -783,6 +797,7 @@ def test_atmosphere_corrector_config_fields_are_exercised():
         "keep_gradient_through_clamps",
         "clip_frozen_precipitation",
         "learned_flux_forcing",
+        "aerosol_radiative_forcing",
         "corrector_disabled_epochs",  # inherited epoch-scheduling field
     }
     actual = {f.name for f in dataclasses.fields(AtmosphereCorrectorConfig)}
@@ -815,6 +830,8 @@ def test_atmosphere_corrector_delta_matches_modified_returns():
         "air_temperature_0",
         "air_temperature_1",
         "USWRFtoa",
+        "USWRFsfc",
+        "DSWRFsfc",
     }
 
 
@@ -1387,3 +1404,173 @@ def test_learned_flux_forcing_requires_the_forcing_and_the_output():
 def test_learned_flux_forcing_config_is_validated(kwargs: dict, match: str):
     with pytest.raises(ValueError, match=match):
         LearnedFluxForcingConfig(**{"name": "AOD", "output_names": ["a"], **kwargs})
+
+
+def _term(
+    mode: Literal["scattering", "scattering_split", "absorbing"], **kwargs: Any
+) -> AerosolRadiativeTermConfig:
+    return AerosolRadiativeTermConfig(
+        "SO4",
+        mode,
+        toa_upward_name="USWRFtoa",
+        surface_net_name="SWnet",
+        surface_downward_name="DSWRFsfc",
+        insolation_name="SOLIN",
+        **kwargs,
+    )
+
+
+def _aerosol_case(terms, latitudes=None):
+    torch.manual_seed(0)
+    shape = (2, 4, 6)
+    gen_data = {
+        "USWRFtoa": 100 + torch.rand(shape),
+        "SWnet": 150 + torch.rand(shape),
+        "DSWRFsfc": 180 + torch.rand(shape),
+    }
+    forcing_data = {
+        "SOLIN": 300 * torch.rand(shape),
+        "SO4": 1e-5 * torch.rand(shape),
+    }
+    ops = LatLonOperations(torch.ones(shape[-2:]))
+    corrector = AtmosphereCorrectorConfig(aerosol_radiative_forcing=terms)._build(
+        ops, None, TIMESTEP, latitudes=latitudes
+    )
+    return corrector, gen_data, forcing_data
+
+
+def _deltas(corrector, gen_data, forcing_data):
+    corrected = corrector({}, gen_data, forcing_data, None).corrected
+    return {k: corrected[k] - gen_data[k] for k in gen_data}
+
+
+def test_aerosol_scattering_reflects_and_keeps_the_column():
+    term = _term("scattering", initial_coefficient=0.05, scale=1e-5)
+    corrector, gen_data, forcing_data = _aerosol_case([term])
+    d = _deltas(corrector, gen_data, forcing_data)
+    expected = 0.05 * forcing_data["SOLIN"] * forcing_data["SO4"] / 1e-5
+    torch.testing.assert_close(d["USWRFtoa"], expected)
+    torch.testing.assert_close(d["SWnet"], -expected)
+    torch.testing.assert_close(d["DSWRFsfc"], -expected)
+    # net TOA shortwave changes by -dUSWRFtoa, as much as the surface net:
+    # the column's absorbed shortwave is unchanged
+    torch.testing.assert_close(-d["USWRFtoa"], d["SWnet"])
+
+
+def test_aerosol_absorbing_keeps_the_toa_and_heats_the_column():
+    term = _term("absorbing", initial_coefficient=0.02, scale=1e-5)
+    corrector, gen_data, forcing_data = _aerosol_case([term])
+    d = _deltas(corrector, gen_data, forcing_data)
+    expected = 0.02 * forcing_data["SOLIN"] * forcing_data["SO4"] / 1e-5
+    torch.testing.assert_close(d["USWRFtoa"], torch.zeros_like(expected))
+    torch.testing.assert_close(d["SWnet"], -expected)
+    torch.testing.assert_close(d["DSWRFsfc"], -expected)
+
+
+def test_aerosol_split_has_separate_toa_and_surface_coefficients():
+    term = _term(
+        "scattering_split",
+        initial_coefficient=0.06,
+        initial_surface_coefficient=0.03,
+        scale=1e-5,
+    )
+    corrector, gen_data, forcing_data = _aerosol_case([term])
+    d = _deltas(corrector, gen_data, forcing_data)
+    sx = forcing_data["SOLIN"] * forcing_data["SO4"] / 1e-5
+    torch.testing.assert_close(d["USWRFtoa"], 0.06 * sx)
+    torch.testing.assert_close(d["SWnet"], -0.03 * sx)
+
+
+def test_aerosol_effect_vanishes_at_night():
+    term = _term("scattering", scale=1e-5)
+    corrector, gen_data, forcing_data = _aerosol_case([term])
+    forcing_data["SOLIN"] = torch.zeros_like(forcing_data["SOLIN"])
+    for delta in _deltas(corrector, gen_data, forcing_data).values():
+        torch.testing.assert_close(delta, torch.zeros_like(delta))
+
+
+def test_aerosol_reference_map_gives_an_anomaly(tmp_path):
+    reference = 5e-6 * torch.rand(4, 6)
+    path = tmp_path / "reference.nc"
+    xr.Dataset({"SO4": (("lat", "lon"), reference.numpy())}).to_netcdf(path)
+    term = _term(
+        "scattering", initial_coefficient=0.05, scale=1e-5, reference_path=str(path)
+    )
+    corrector, gen_data, forcing_data = _aerosol_case([term])
+    d = _deltas(corrector, gen_data, forcing_data)
+    expected = 0.05 * forcing_data["SOLIN"] * (forcing_data["SO4"] - reference) / 1e-5
+    torch.testing.assert_close(d["USWRFtoa"], expected)
+
+
+def test_aerosol_learned_coefficients_stay_positive_and_get_gradients():
+    term = _term("scattering_split", initial_coefficient=0.05, scale=1e-5)
+    corrector, gen_data, forcing_data = _aerosol_case([term])
+    (module,) = corrector.torch_modules
+    parameters = module.aerosol_radiative_forcing
+    corrected = corrector({}, gen_data, forcing_data, None).corrected
+    (corrected["USWRFtoa"].sum() - corrected["SWnet"].sum()).backward()
+    assert torch.all(parameters.raw_0.grad.abs() > 0)
+    with torch.no_grad():
+        parameters.raw_0.fill_(-100.0)
+    assert torch.all(parameters.coefficients(0) >= 0)
+    values = corrector.learned_values()
+    assert set(values) == {
+        "aerosol/SO4/scattering_split/c",
+        "aerosol/SO4/scattering_split/c_surface",
+    }
+
+
+def test_aerosol_latitude_modes_shape_the_coefficient():
+    latitudes = torch.linspace(-60.0, 60.0, 4)
+    term = _term("scattering", initial_coefficient=0.05, scale=1e-5, latitude_modes=2)
+    corrector, gen_data, forcing_data = _aerosol_case([term], latitudes)
+    parameters = corrector.torch_modules[0].aerosol_radiative_forcing
+    with torch.no_grad():
+        parameters.phi_0.copy_(torch.tensor([0.5, 0.0]))
+    d = _deltas(corrector, gen_data, forcing_data)
+    mu = torch.sin(torch.deg2rad(latitudes))
+    expected = (
+        0.05
+        * torch.exp(0.5 * mu)[:, None]
+        * forcing_data["SOLIN"]
+        * forcing_data["SO4"]
+        / 1e-5
+    )
+    torch.testing.assert_close(d["USWRFtoa"], expected)
+
+
+def test_aerosol_fixed_terms_have_no_parameters_and_state_round_trips():
+    fixed = _term("scattering", learn=False)
+    corrector, *_ = _aerosol_case([fixed])
+    assert corrector.torch_modules == []
+    assert corrector.get_state() == {}
+    learned = _term("absorbing")
+    corrector, *_ = _aerosol_case([learned])
+    with torch.no_grad():
+        corrector.torch_modules[0].aerosol_radiative_forcing.raw_0.fill_(0.3)
+    other, *_ = _aerosol_case([learned])
+    other.load_state(corrector.get_state())
+    assert other.learned_values() == corrector.learned_values()
+
+
+def test_aerosol_requires_insolation_and_outputs():
+    term = _term("scattering")
+    corrector, gen_data, forcing_data = _aerosol_case([term])
+    del forcing_data["SOLIN"]
+    with pytest.raises(ValueError, match="corrector_forcing_names"):
+        corrector({}, gen_data, forcing_data, None)
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"initial_coefficient": 0.0}, "positive"),
+        ({"initial_surface_coefficient": 0.1}, "only used by scattering_split"),
+        ({"scale": -1.0}, "scale"),
+        ({"latitude_modes": -1}, "latitude_modes"),
+        ({"transform": "log"}, "log_offset"),
+    ],
+)
+def test_aerosol_term_config_is_validated(kwargs: dict, match: str):
+    with pytest.raises(ValueError, match=match):
+        AerosolRadiativeTermConfig(**{"name": "SO4", "mode": "scattering", **kwargs})
