@@ -5,6 +5,7 @@ import os
 from typing import Any
 
 import numpy as np
+import torch
 
 METRICS_FILENAME = "metrics.jsonl"
 
@@ -84,6 +85,10 @@ def _extract_serializable(data: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, np.generic) or (
             isinstance(value, np.ndarray) and value.ndim == 0
         ):
+            value = value.item()
+        # Training metrics (e.g. batch_loss, learned corrector coefficients)
+        # stay single-element tensors to avoid a device sync per batch.
+        if isinstance(value, torch.Tensor) and value.numel() == 1:
             value = value.item()
         if isinstance(value, int | float | bool):
             result[key] = value

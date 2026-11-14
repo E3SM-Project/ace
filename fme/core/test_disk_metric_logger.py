@@ -4,6 +4,7 @@ import os
 
 import numpy as np
 import pytest
+import torch
 
 from fme.core.disk_metric_logger import METRICS_FILENAME, DiskMetricLogger, read_metrics
 
@@ -120,6 +121,24 @@ def test_numpy_scalars_are_logged(log_dir):
 
     records = read_metrics(log_dir)
     assert records[0] == {"step": 0, "crps": 0.25, "rmse": 1.5, "count": 3}
+
+
+def test_single_element_tensors_are_logged(log_dir):
+    """Training metrics such as batch_loss are kept as single-element tensors;
+    they are scalars and must be kept, while larger tensors are skipped."""
+    logger = DiskMetricLogger(log_dir)
+    logger.log(
+        {
+            "batch_loss": torch.tensor(0.5),
+            "coefficient": torch.tensor([2.0]),
+            "profile": torch.tensor([1.0, 2.0]),
+        },
+        step=0,
+    )
+    logger.close()
+
+    records = read_metrics(log_dir)
+    assert records[0] == {"step": 0, "batch_loss": 0.5, "coefficient": 2.0}
 
 
 def test_all_non_scalar_skips_entire_line(log_dir):
