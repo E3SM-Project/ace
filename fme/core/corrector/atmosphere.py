@@ -255,6 +255,131 @@ class EnergyBudgetConfig:
 
 
 @dataclasses.dataclass
+class LearnedFluxForcingConfig:
+    """A learned local flux forcing: ``coef_j * x`` added to each output
+    ``j`` in ``output_names`` before the other corrections, where ``x`` is a
+    transform of the forcing ``name`` at the step's output time, cell by cell.
+
+    ``x = (field - reference) / scale`` for ``transform: linear`` and
+    ``x = log((field + log_offset) / (reference + log_offset))`` for
+    ``transform: log``. The coefficients (W/m**2, or the output's units, per
+    unit of ``x``) are trainable, start at zero so a warm start is unchanged,
+    and are optimized, checkpointed and averaged by the EMA with the network.
+    Because the forcing is applied before the energy-budget correction, the
+    budget sees the perturbed fluxes, and so does a coupled ocean.
+
+    ``name`` must be an input of the step, e.g. one of its
+    ``corrector_forcing_names``.
+
+    Parameters:
+        name: The forcing variable, e.g. an aerosol optical depth or burden.
+        output_names: The predicted variables it perturbs, e.g. surface and
+            top-of-atmosphere shortwave fluxes.
+        transform: ``linear`` or ``log``.
+        reference: The forcing value at which ``x`` is zero.
+        scale: Forcing units per unit of ``x`` (``linear`` only). Must be
+            positive.
+        log_offset: Added to the forcing and reference before the log
+            (``log`` only); ``reference + log_offset`` must be positive.
+        coefficient_scale: Change of a coefficient per unit change of its raw
+            parameter; with Adam, a coefficient moves by up to about the
+            learning rate times this per step. Must be positive.
+    """
+
+    name: str
+    output_names: list[str]
+    transform: Literal["linear", "log"] = "linear"
+    reference: float = 0.0
+    scale: float = 1.0
+    log_offset: float = 0.0
+    coefficient_scale: float = 1.0
+
+    def __post_init__(self):
+        if len(self.output_names) == 0:
+            raise ValueError("output_names must not be empty")
+        if len(set(self.output_names)) != len(self.output_names):
+            raise ValueError(f"output_names must be unique, got {self.output_names}")
+        for name in ("scale", "coefficient_scale"):
+            value = getattr(self, name)
+            if not (math.isfinite(value) and value > 0):
+                raise ValueError(f"{name} must be positive and finite, got {value}")
+        if self.transform == "log" and not self.reference + self.log_offset > 0:
+            raise ValueError(
+                "the log transform requires reference + log_offset > 0, got "
+                f"{self.reference} + {self.log_offset}"
+            )
+
+    def transformed(self, field: torch.Tensor) -> torch.Tensor:
+        if self.transform == "log":
+            return torch.log(
+                (field + self.log_offset) / (self.reference + self.log_offset)
+            )
+        return (field - self.reference) / self.scale
+
+
+class LearnedFluxForcingParameters(nn.Module):
+    """One zero-initialized coefficient per (forcing term, output)."""
+
+    def __init__(self, terms: list[LearnedFluxForcingConfig]):
+        super().__init__()
+        self._terms = terms
+        self.coefficients_raw = nn.ParameterList(
+            [nn.Parameter(torch.zeros(len(term.output_names))) for term in terms]
+        )
+
+    def coefficients(self, i: int) -> torch.Tensor:
+        return self._terms[i].coefficient_scale * self.coefficients_raw[i]
+
+    def learned_values(self) -> dict[str, torch.Tensor]:
+        result: dict[str, torch.Tensor] = {}
+        for i, term in enumerate(self._terms):
+            for j, output in enumerate(term.output_names):
+                result[f"flux_forcing/{term.name}/{output}"] = self.coefficients(i)[
+                    j
+                ].detach()
+        return result
+
+
+@dataclasses.dataclass
+class LearnedFluxForcing:
+    """Correction that adds the learned flux forcings to their outputs."""
+
+    terms: list[LearnedFluxForcingConfig]
+    parameters: LearnedFluxForcingParameters
+
+    def __call__(
+        self,
+        input_data: TensorMapping,
+        gen_data: TensorMapping,
+        forcing_data: TensorMapping,
+        corrector_state: CorrectorState | None,
+    ) -> tuple[TensorDict, CorrectorState | None]:
+        """
+        Returns:
+            A tuple whose ``TensorDict`` contains only the perturbed outputs.
+        """
+        modified: TensorDict = {}
+        for i, term in enumerate(self.terms):
+            if term.name not in forcing_data:
+                raise ValueError(
+                    f"The learned flux forcing needs '{term.name}' in the "
+                    "corrector's forcing data; add it to the step's "
+                    "corrector_forcing_names."
+                )
+            x = term.transformed(forcing_data[term.name])
+            coefficients = self.parameters.coefficients(i)
+            for j, output in enumerate(term.output_names):
+                if output not in gen_data:
+                    raise ValueError(
+                        f"The learned flux forcing output '{output}' is not "
+                        "predicted."
+                    )
+                current = modified.get(output, gen_data[output])
+                modified[output] = current + coefficients[j] * x
+        return modified, corrector_state
+
+
+@dataclasses.dataclass
 class ConserveDryAir:
     """Correction that pins the global-mean dry-air mass to its IC value.
 
@@ -555,6 +680,9 @@ class AtmosphereCorrectorConfig(CorrectorConfigABC):
             since frozen precipitation contributes to the surface energy flux via
             the latent heat of freezing. Defaults to False so that previously
             trained checkpoints, which did not apply this clip, are unaffected.
+        learned_flux_forcing: Learned local flux forcings (see
+            ``LearnedFluxForcingConfig``), applied before every other
+            correction. Defaults to none.
     """
 
     @classmethod
@@ -576,6 +704,9 @@ class AtmosphereCorrectorConfig(CorrectorConfigABC):
     total_energy_budget_correction: EnergyBudgetConfig | None = None
     keep_gradient_through_clamps: bool = False
     clip_frozen_precipitation: bool = False
+    learned_flux_forcing: list[LearnedFluxForcingConfig] = dataclasses.field(
+        default_factory=list
+    )
 
     def _get_corrector(
         self,
@@ -596,6 +727,16 @@ class AtmosphereCorrectorConfig(CorrectorConfigABC):
         area_weighted_mean = gridded_operations.area_weighted_mean
         timestep_seconds = timestep.total_seconds()
         corrections: list[Correction] = []
+        learnable = nn.ModuleDict()
+        if len(self.learned_flux_forcing) > 0:
+            # first, so positivity and the budgets see the perturbed fluxes
+            flux_parameters = LearnedFluxForcingParameters(
+                self.learned_flux_forcing
+            ).to(fme.get_device())
+            learnable["flux_forcing"] = flux_parameters
+            corrections.append(
+                LearnedFluxForcing(self.learned_flux_forcing, flux_parameters)
+            )
         if len(self.force_positive_names) > 0:
             # do this step before imposing other conservation correctors, since
             # otherwise it could end up creating violations of those constraints.
@@ -625,7 +766,6 @@ class AtmosphereCorrectorConfig(CorrectorConfigABC):
                     clip_frozen_precipitation=self.clip_frozen_precipitation,
                 )
             )
-        learnable = nn.ModuleDict()
         if self.total_energy_budget_correction is not None:
             co2_heating = self.total_energy_budget_correction.co2_heating
             co2_parameters = None

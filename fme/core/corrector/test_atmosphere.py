@@ -17,6 +17,7 @@ from .atmosphere import (
     AtmosphereCorrectorConfig,
     CO2HeatingConfig,
     EnergyBudgetConfig,
+    LearnedFluxForcingConfig,
     _adjust_gen_dry_air_to_target,
     _clip_frozen_precipitation,
     _energy_correction_factor,
@@ -750,6 +751,9 @@ def _build_full_atmosphere_corrector(tensor_shape):
         force_positive_names=["PRATEsfc"],
         total_energy_budget_correction=EnergyBudgetConfig("constant_temperature", 1.0),
         clip_frozen_precipitation=True,
+        learned_flux_forcing=[
+            LearnedFluxForcingConfig("HGTsfc", ["USWRFtoa"], reference=500.0)
+        ],
     )
     input_data, gen_data, forcing_data, vertical_coord = _get_corrector_test_input(
         tensor_shape
@@ -778,6 +782,7 @@ def test_atmosphere_corrector_config_fields_are_exercised():
         "total_energy_budget_correction",
         "keep_gradient_through_clamps",
         "clip_frozen_precipitation",
+        "learned_flux_forcing",
         "corrector_disabled_epochs",  # inherited epoch-scheduling field
     }
     actual = {f.name for f in dataclasses.fields(AtmosphereCorrectorConfig)}
@@ -809,6 +814,7 @@ def test_atmosphere_corrector_delta_matches_modified_returns():
         "total_frozen_precipitation_rate",
         "air_temperature_0",
         "air_temperature_1",
+        "USWRFtoa",
     }
 
 
@@ -1257,3 +1263,127 @@ def test_fixed_co2_heating_has_no_learned_state():
 def test_learned_co2_heating_config_is_validated(kwargs: dict, match: str):
     with pytest.raises(ValueError, match=match):
         CO2HeatingConfig(CO2_REF, **kwargs)
+
+
+def _flux_forcing_case(terms: list[LearnedFluxForcingConfig]):
+    torch.manual_seed(0)
+    shape = (2, 5, 5)
+    input_data, gen_data, forcing_data, vertical_coord = _get_corrector_test_input(
+        shape
+    )
+    forcing_data["AOD"] = 0.1 + 0.05 * torch.rand(size=shape)
+    ops = LatLonOperations(torch.ones(shape[-2:]))
+    corrector = AtmosphereCorrectorConfig(learned_flux_forcing=terms)._build(
+        ops, vertical_coord, TIMESTEP
+    )
+    return corrector, input_data, gen_data, forcing_data
+
+
+def test_learned_flux_forcing_starts_at_zero_and_adds_coef_times_field():
+    term = LearnedFluxForcingConfig(
+        "AOD", ["USWRFsfc", "USWRFtoa"], reference=0.1, scale=0.05
+    )
+    corrector, input_data, gen_data, forcing_data = _flux_forcing_case([term])
+    result = corrector(input_data, gen_data, forcing_data, None)
+    for name in ["USWRFsfc", "USWRFtoa"]:
+        torch.testing.assert_close(result.corrected[name], gen_data[name])
+    (module,) = corrector.torch_modules
+    with torch.no_grad():
+        module.flux_forcing.coefficients_raw[0].copy_(torch.tensor([-20.0, 5.0]))
+    result = corrector(input_data, gen_data, forcing_data, None)
+    x = (forcing_data["AOD"] - 0.1) / 0.05
+    torch.testing.assert_close(
+        result.corrected["USWRFsfc"], gen_data["USWRFsfc"] - 20.0 * x
+    )
+    torch.testing.assert_close(
+        result.corrected["USWRFtoa"], gen_data["USWRFtoa"] + 5.0 * x
+    )
+    assert corrector.learned_values() == {
+        "flux_forcing/AOD/USWRFsfc": pytest.approx(-20.0),
+        "flux_forcing/AOD/USWRFtoa": pytest.approx(5.0),
+    }
+
+
+def test_learned_flux_forcing_terms_add_up_and_get_gradients():
+    terms = [
+        LearnedFluxForcingConfig("AOD", ["USWRFsfc"], coefficient_scale=10.0),
+        LearnedFluxForcingConfig(
+            "AOD", ["USWRFsfc"], transform="log", reference=0.1, log_offset=0.01
+        ),
+    ]
+    corrector, input_data, gen_data, forcing_data = _flux_forcing_case(terms)
+    (module,) = corrector.torch_modules
+    with torch.no_grad():
+        module.flux_forcing.coefficients_raw[0].fill_(1.0)
+        module.flux_forcing.coefficients_raw[1].fill_(2.0)
+    corrected = corrector(input_data, gen_data, forcing_data, None).corrected
+    aod = forcing_data["AOD"]
+    expected = gen_data["USWRFsfc"] + 10.0 * aod + 2.0 * torch.log((aod + 0.01) / 0.11)
+    torch.testing.assert_close(corrected["USWRFsfc"], expected)
+    corrected["USWRFsfc"].sum().backward()
+    for raw in module.flux_forcing.coefficients_raw:
+        assert raw.grad is not None and torch.all(raw.grad.abs() > 0)
+
+
+def test_learned_flux_forcing_runs_before_the_energy_budget():
+    """The budget's temperature correction sees the perturbed flux."""
+    term = LearnedFluxForcingConfig("AOD", ["USWRFtoa"])
+    torch.manual_seed(0)
+    shape = (2, 5, 5)
+    input_data, gen_data, forcing_data, vertical_coord = _get_corrector_test_input(
+        shape
+    )
+    forcing_data["AOD"] = torch.ones(shape)
+    ops = LatLonOperations(torch.ones(shape[-2:]))
+    temperatures = []
+    for coefficient in [0.0, 10.0]:
+        corrector = AtmosphereCorrectorConfig(
+            learned_flux_forcing=[term],
+            total_energy_budget_correction=EnergyBudgetConfig("constant_temperature"),
+        )._build(ops, vertical_coord, TIMESTEP)
+        with torch.no_grad():
+            corrector.torch_modules[0].flux_forcing.coefficients_raw[0].fill_(
+                coefficient
+            )
+        corrected = corrector(input_data, gen_data, forcing_data, None).corrected
+        temperatures.append(corrected["air_temperature_0"])
+    # 10 W/m2 more reflected at the top of the atmosphere cools the column
+    assert torch.all(temperatures[1] < temperatures[0])
+
+
+def test_learned_flux_forcing_state_round_trip():
+    term = LearnedFluxForcingConfig("AOD", ["USWRFsfc", "USWRFtoa"])
+    corrector, *_ = _flux_forcing_case([term])
+    with torch.no_grad():
+        corrector.torch_modules[0].flux_forcing.coefficients_raw[0].fill_(-3.0)
+    other, *_ = _flux_forcing_case([term])
+    other.load_state(corrector.get_state())
+    assert other.learned_values() == corrector.learned_values()
+
+
+def test_learned_flux_forcing_requires_the_forcing_and_the_output():
+    corrector, input_data, gen_data, forcing_data = _flux_forcing_case(
+        [LearnedFluxForcingConfig("missing", ["USWRFsfc"])]
+    )
+    with pytest.raises(ValueError, match="corrector_forcing_names"):
+        corrector(input_data, gen_data, forcing_data, None)
+    corrector, input_data, gen_data, forcing_data = _flux_forcing_case(
+        [LearnedFluxForcingConfig("AOD", ["not_predicted"])]
+    )
+    with pytest.raises(ValueError, match="not predicted"):
+        corrector(input_data, gen_data, forcing_data, None)
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"output_names": []}, "must not be empty"),
+        ({"output_names": ["a", "a"]}, "unique"),
+        ({"scale": 0.0}, "scale"),
+        ({"coefficient_scale": -1.0}, "coefficient_scale"),
+        ({"transform": "log", "reference": 0.0}, "log_offset"),
+    ],
+)
+def test_learned_flux_forcing_config_is_validated(kwargs: dict, match: str):
+    with pytest.raises(ValueError, match=match):
+        LearnedFluxForcingConfig(**{"name": "AOD", "output_names": ["a"], **kwargs})
