@@ -160,3 +160,19 @@ def test_apply_copy_weights_config(
                     param.detach().cpu().numpy(),
                     original_dest_model_state[name].detach().cpu().numpy(),
                 )
+
+
+@pytest.mark.parametrize("zero_remainder", [True, False])
+def test_overwrite_weights_zero_remainder(zero_remainder: bool):
+    torch.manual_seed(0)
+    small = SimpleLinearModule(10, 4)
+    large = SimpleLinearModule(12, 4)
+    overwrite_weights(small.state_dict(), large, zero_remainder=zero_remainder)
+    extra = large.linear.weight.data[:, 10:]
+    if zero_remainder:
+        torch.testing.assert_close(extra, torch.zeros_like(extra))
+        x = torch.randn(3, 12)
+        torch.testing.assert_close(large(x), small(x[:, :10]))
+    else:
+        assert torch.all(extra != 0)
+    torch.testing.assert_close(large.linear.weight.data[:, :10], small.linear.weight)

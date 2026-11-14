@@ -95,6 +95,7 @@ def overwrite_weights(
     from_state: Mapping[str, Any],
     to_module: torch.nn.Module,
     exclude_parameters: list[str] | None = None,
+    zero_remainder: bool = False,
 ):
     """
     Overwrite the weights in to_module with the weights in from_state.
@@ -111,6 +112,8 @@ def overwrite_weights(
         to_module: module whose weights will be overwritten
         exclude_parameters: list of parameter names to exclude from the loaded
             weights. Wildcards can be used, e.g. "decoder.*.weight".
+        zero_remainder: if True, the part of a larger parameter beyond the
+            loaded slice is set to zero instead of keeping its current value.
     """
     if exclude_parameters is None:
         exclude_parameters = []
@@ -127,12 +130,14 @@ def overwrite_weights(
             continue
         from_param = from_state[name]
         try:
-            overwrite_weight_initial_slice(to_module, name, from_param)
+            overwrite_weight_initial_slice(
+                to_module, name, from_param, zero_remainder=zero_remainder
+            )
         except AttributeError:  # if state is not a parameter
             pass
 
 
-def overwrite_weight_initial_slice(module, name, from_param):
+def overwrite_weight_initial_slice(module, name, from_param, zero_remainder=False):
     """
     Overwrite the initial slice of a parameter in module with from_param.
 
@@ -147,6 +152,7 @@ def overwrite_weight_initial_slice(module, name, from_param):
         module: module whose parameter will be overwritten
         name: name of the parameter to be overwritten
         from_param: parameter to overwrite with
+        zero_remainder: if True, set the rest of the parameter to zero
     """
     try:
         to_param = module.get_parameter(name)
@@ -170,7 +176,10 @@ def overwrite_weight_initial_slice(module, name, from_param):
             )
     slices = tuple(slice(0, size) for size in from_param.shape)
     with torch.no_grad():
-        new_param_data = to_param.data.clone()
+        if zero_remainder:
+            new_param_data = torch.zeros_like(to_param.data)
+        else:
+            new_param_data = to_param.data.clone()
         new_param_data[slices] = from_param.data
         _set_nested_parameter(module, name, new_param_data)
 

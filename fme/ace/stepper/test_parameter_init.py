@@ -465,3 +465,20 @@ def test_parameter_init_weights_loaded_once(tmpdir):
     )
     # the weights should not be loaded again
     mock_load_weights_and_history.assert_called_once()
+
+
+def test_zero_extra_slices_warm_start_ignores_new_input_channels():
+    """New input channels appended to the inputs get zero weights, so the
+    warm-started module reproduces the loaded one."""
+    torch.manual_seed(0)
+    small = torch.nn.Conv2d(3, 5, kernel_size=1)
+    large = torch.nn.Conv2d(4, 5, kernel_size=1)
+    config = ParameterInitializationConfig(
+        weights_path="unused", zero_extra_slices=True
+    )
+    initializer = config.build(
+        load_weights_and_history=lambda _: ([small.state_dict()], TrainingHistory())
+    )
+    initializer.apply_weights([large])
+    x = torch.randn(2, 4, 6, 6)
+    torch.testing.assert_close(large(x), small(x[:, :3]))

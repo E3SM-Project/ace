@@ -111,6 +111,12 @@ class ParameterInitializationConfig:
             By default modules are unfrozen and all parameters are included.
             Must be provided in the same order as provided by the stepper's
             `.modules` attribute.
+        zero_extra_slices: If True, when a built parameter is larger than the
+            loaded one, set the part beyond the loaded slice to zero instead of
+            keeping its random initialization. With new input variables
+            appended to the end of ``in_names``, this zero-initializes their
+            input weights, so the warm-started model initially ignores them
+            and reproduces the loaded model.
         alpha: L2 regularization coefficient keeping initialized weights
             close to their intiial values
         beta: L2 regularization coefficient keeping uninitialized weights
@@ -121,6 +127,7 @@ class ParameterInitializationConfig:
 
     weights_path: str | None = None
     parameters: list[ParameterClassification] = dataclasses.field(default_factory=list)
+    zero_extra_slices: bool = False
     alpha: float = 0.0
     beta: float = 0.0
     exclude_parameters: list[str] | None = None
@@ -214,6 +221,7 @@ class ParameterInitializer:
                     state_dict,
                     module,
                     exclude_parameters=classification.exclude,
+                    zero_remainder=self.config.zero_extra_slices,
                 )
 
     def freeze_weights(self, modules: list[nn.Module]):
