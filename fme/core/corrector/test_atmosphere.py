@@ -1574,3 +1574,15 @@ def test_aerosol_requires_insolation_and_outputs():
 def test_aerosol_term_config_is_validated(kwargs: dict, match: str):
     with pytest.raises(ValueError, match=match):
         AerosolRadiativeTermConfig(**{"name": "SO4", "mode": "scattering", **kwargs})
+
+
+def test_aerosol_linear_and_log_terms_of_one_field_log_separately():
+    terms = [
+        _term("scattering", scale=1e-5),
+        _term("scattering", transform="log", log_offset=1e-6),
+    ]
+    corrector, *_ = _aerosol_case(terms)
+    assert set(corrector.learned_values()) == {
+        "aerosol/SO4/scattering/c",
+        "aerosol/SO4/scattering/log/c",
+    }

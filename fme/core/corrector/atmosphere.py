@@ -558,13 +558,18 @@ class AerosolRadiativeParameters(nn.Module):
             if not term.learn:
                 continue
             c = self.coefficients(i).detach()
-            result[f"aerosol/{term.name}/{term.mode}/c"] = c[0]
+            # a log term (e.g. Twomey-like) may share its field and mode with a
+            # linear one, so its transform is part of the key
+            key = f"aerosol/{term.name}/{term.mode}"
+            if term.transform == "log":
+                key += "/log"
+            result[f"{key}/c"] = c[0]
             if term.n_coefficients == 2:
-                result[f"aerosol/{term.name}/{term.mode}/c_surface"] = c[1]
+                result[f"{key}/c_surface"] = c[1]
             if term.latitude_modes > 0:
                 phi = term.coefficient_scale * getattr(self, f"phi_{i}").detach()
                 for k, value in enumerate(phi):
-                    result[f"aerosol/{term.name}/{term.mode}/phi_{k + 1}"] = value
+                    result[f"{key}/phi_{k + 1}"] = value
         return result
 
 
