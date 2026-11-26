@@ -1218,6 +1218,24 @@ def test_learned_co2_profile_floor_keeps_the_correction_finite():
         assert torch.all(torch.isfinite(corrected[name]))
 
 
+def test_learned_co2_profile_floor_keeps_the_column_energy_change():
+    """When the floor binds, the profile delivers a different energy than asked
+    for (even the opposite sign); the uniform correction must make up the
+    difference, so the column still gains exactly the configured heating."""
+    learned = CO2HeatingConfig(
+        CO2_REF, temperature_profile=[-0.2, 1.0], learn_temperature_profile=True
+    )
+    co2 = [2 * CO2_REF, 0.7 * CO2_REF]
+    reference, _ = _learned_co2_case(learned, co2)
+    expected = _implied_heating_of(reference, co2)
+    corrector, parameters = _learned_co2_case(learned, co2)
+    with torch.no_grad():
+        # a profile that removes energy from the column overall
+        parameters.temperature_profile_raw.copy_(torch.tensor([-5.0, -1.0]))
+    heating = _implied_heating_of(corrector, co2)
+    torch.testing.assert_close(heating, expected, atol=1e-6, rtol=0)
+
+
 def test_positive_learned_co2_coefficient_stays_positive():
     learned = CO2HeatingConfig(
         CO2_REF, learn_forcing_per_ln_co2=True, positive_forcing_per_ln_co2=True

@@ -1414,18 +1414,16 @@ def _force_conserve_total_energy(
     energy_to_temperature_factor = _energy_correction_factor(gen, vertical_coordinate)
     # take global mean to impose a spatially uniform temperature correction
     energy_to_temp_factor_gm = area_weighted_mean(energy_to_temperature_factor, True)
-    temperature_correction = (
-        energy_correction - profiled_energy
-    ) / energy_to_temp_factor_gm
 
     air_temperature_names = gen.get_all_vertical_level_names("air_temperature")
     if profiled_heating is None:
         # apply same temperature correction to all vertical layers
+        temperature_correction = energy_correction / energy_to_temp_factor_gm
         return {
             name: gen.data[name] + temperature_correction
             for name in air_temperature_names
         }
-    profile_correction = _profiled_temperature_correction(
+    profile_correction, delivered_energy = _profiled_temperature_correction(
         gen,
         vertical_coordinate,
         area_weighted_mean,
@@ -1434,6 +1432,11 @@ def _force_conserve_total_energy(
         check=profiled_heating.check and not profiled_heating.floor,
         floor=profiled_heating.floor,
     )
+    # the uniform part supplies whatever the profile does not (all of the
+    # energy budget except the profile's own contribution)
+    temperature_correction = (
+        energy_correction - delivered_energy
+    ) / energy_to_temp_factor_gm
     return {
         name: gen.data[name] + temperature_correction + profile_correction[..., k]
         for k, name in enumerate(air_temperature_names)
@@ -1448,7 +1451,7 @@ def _profiled_temperature_correction(
     temperature_profile: list[float] | torch.Tensor,
     check: bool = True,
     floor: bool = False,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """The horizontally uniform temperature change ``a * w_k`` of each level
     that changes the global-mean column energy by ``energy`` (J/m**2).
 
@@ -1456,9 +1459,14 @@ def _profiled_temperature_correction(
     (this synchronizes the device). With ``floor``, the column energy per unit
     amplitude is floored at a tenth of its value for the weights' magnitudes,
     which keeps the amplitude finite for any weights (e.g. trainable ones).
+    Where the floor binds, the change no longer adds ``energy`` (it may add
+    less, or remove energy), so the energy it does add is returned for the
+    caller to balance.
 
     Returns:
-        A tensor with singleton horizontal dimensions and the levels last.
+        The temperature change, a tensor with singleton horizontal dimensions
+        and the levels last, and the global-mean column energy (J/m**2) it
+        adds: ``energy`` itself unless ``floor``.
     """
     sensitivity = _energy_temperature_sensitivity(gen, vertical_coordinate)
     if len(temperature_profile) != sensitivity.shape[-1]:
@@ -1472,6 +1480,7 @@ def _profiled_temperature_correction(
     energy_per_amplitude = area_weighted_mean(
         (sensitivity * weights).sum(dim=-1), keepdim=True
     )
+    delivered_per_amplitude = energy_per_amplitude
     if floor:
         gross = area_weighted_mean(
             (sensitivity * weights.abs()).sum(dim=-1), keepdim=True
@@ -1483,7 +1492,8 @@ def _profiled_temperature_correction(
             f"energy-weighted sum), got {temperature_profile}"
         )
     amplitude = energy / energy_per_amplitude
-    return amplitude.unsqueeze(-1) * weights
+    delivered = amplitude * delivered_per_amplitude if floor else energy
+    return amplitude.unsqueeze(-1) * weights, delivered
 
 
 def _energy_temperature_sensitivity(
