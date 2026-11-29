@@ -32,6 +32,28 @@ def using_gpu() -> bool:
     return get_device().type == "cuda"
 
 
+def configure_gpu_kernels(deterministic: bool = False) -> None:
+    """Choose GPU kernel selection for a run; no-op when not using a GPU.
+
+    By default cuDNN's autotuner picks kernels by timing them, which is fastest
+    but can pick different kernels between runs (e.g. on a busy node); chaotic
+    rollouts then turn last-bit differences into different trajectories. With
+    deterministic=True the autotuner is off and deterministic algorithms are
+    requested (warn-only), so repeated runs with the same seed, hardware,
+    software and batch size are bit-identical, at some cost in speed.
+    """
+    if not using_gpu():
+        return
+    if deterministic:
+        # read when the cuBLAS handle is created, i.e. before the first matmul
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    else:
+        torch.backends.cudnn.benchmark = True
+
+
 def using_srun() -> bool:
     """If using srun instead of torchrun, set FME_USE_SRUN=1 in the environment."""
     if os.environ.get("FME_USE_SRUN", "0") == "1":

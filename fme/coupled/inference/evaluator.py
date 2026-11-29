@@ -6,7 +6,6 @@ from collections.abc import Callable, Sequence
 import dacite
 import torch
 
-import fme
 from fme.ace.stepper import StepperOverrideConfig, apply_stepper_override
 from fme.ace.stepper import load_stepper as load_single_stepper
 from fme.ace.stepper import (
@@ -16,6 +15,7 @@ from fme.ace.stepper.single_module import apply_stepper_override_to_stepper_conf
 from fme.core.cli import prepare_config, prepare_directory
 from fme.core.cloud import makedirs
 from fme.core.derived_variables import get_derived_variable_metadata
+from fme.core.device import configure_gpu_kernels
 from fme.core.generics.inference import get_record_to_wandb, run_inference
 from fme.core.logging_utils import LoggingConfig
 from fme.core.timing import GlobalTimer
@@ -354,6 +354,10 @@ class InferenceEvaluatorConfig:
             ocean ``seed + 1``. Leave unset (None) for the default
             non-reproducible behavior. Only affects the stepper rollout (not the
             ``prediction_loader`` comparison path).
+        deterministic: If True, use deterministic GPU kernels (cuDNN autotuner
+            off, deterministic algorithms on) so that, together with ``seed``,
+            repeated runs on the same hardware and software are bit-identical.
+            Slower; default False keeps the autotuner.
     """
 
     experiment_dir: str
@@ -373,6 +377,7 @@ class InferenceEvaluatorConfig:
     atmosphere_stepper_override: StepperOverrideConfig | None = None
     use_ema_if_available: bool = True
     seed: int | None = None
+    deterministic: bool = False
 
     def __post_init__(self):
         _validate_coupled_steps_config(
@@ -506,8 +511,7 @@ def run_evaluator_from_config(config: InferenceEvaluatorConfig):
     makedirs(config.experiment_dir, exist_ok=True)
     config.configure_logging(log_filename="inference_out.log")
 
-    if fme.using_gpu():
-        torch.backends.cudnn.benchmark = True
+    configure_gpu_kernels(config.deterministic)
 
     stepper_config = config.load_stepper_config()
     logging.info("Loading inference data")
