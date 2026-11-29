@@ -98,6 +98,44 @@ def test_sea_ice_fraction_keep_gradient_passes_gradient_through_clamp():
     torch.testing.assert_close(sif_ste.grad, torch.ones_like(raw))
 
 
+def test_sea_ice_fraction_max_sst_zeroes_ice_in_warm_water():
+    def run(max_sst_for_sea_ice: float | None):
+        config = SeaIceFractionConfig(
+            sea_ice_fraction_name="sea_ice_fraction",
+            land_fraction_name="land_fraction",
+            zero_where_ice_free_names=["sea_ice_volume"],
+            max_sst_for_sea_ice=max_sst_for_sea_ice,
+        )
+        gen_data = {
+            "sea_ice_fraction": torch.tensor([0.5, 0.7, 0.4, 0.3], device=DEVICE),
+            "sea_ice_volume": torch.tensor([1.0, 2.0, 3.0, 4.0], device=DEVICE),
+            "sst": torch.tensor([271.0, 285.0, 274.0, float("nan")], device=DEVICE),
+        }
+        input_data = {"land_fraction": torch.zeros(4, device=DEVICE)}
+        return config(gen_data, input_data)
+
+    unguarded = run(None)
+    torch.testing.assert_close(
+        unguarded["sea_ice_fraction"],
+        torch.tensor([0.5, 0.7, 0.4, 0.3], device=DEVICE),
+    )
+    torch.testing.assert_close(
+        unguarded["sea_ice_volume"],
+        torch.tensor([1.0, 2.0, 3.0, 4.0], device=DEVICE),
+    )
+    guarded = run(273.5)
+    # ice is removed only where the SST is above the threshold; NaN SST
+    # (e.g. land) leaves the ice untouched
+    torch.testing.assert_close(
+        guarded["sea_ice_fraction"],
+        torch.tensor([0.5, 0.0, 0.0, 0.3], device=DEVICE),
+    )
+    torch.testing.assert_close(
+        guarded["sea_ice_volume"],
+        torch.tensor([1.0, 0.0, 0.0, 4.0], device=DEVICE),
+    )
+
+
 def test_ocean_corrector_keep_gradient_through_clamps_forward_unchanged():
     # The straight-through flag must not change forward values; only gradients.
     torch.manual_seed(0)

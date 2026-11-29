@@ -88,12 +88,22 @@ class SeaIceFractionConfig:
         remove_negative_ocean_fraction: If True, reduce sea_ice_fraction
             to prevent ocean_fraction (1 - sea_ice_fraction - land_fraction)
             from being negative.
+        max_sst_for_sea_ice: If set, sea_ice_fraction is set to 0 wherever
+            the generated sea surface temperature exceeds this value (same
+            units as the SST, e.g. K), before the fields in
+            zero_where_ice_free_names are zeroed. Guards against a generated
+            ice state in open ocean far too warm to hold ice. If None (the
+            default), the SST is not used.
+        sst_name: Name of the generated sea surface temperature variable,
+            used only when max_sst_for_sea_ice is set.
     """
 
     sea_ice_fraction_name: str
     land_fraction_name: str
     zero_where_ice_free_names: list[str] = dataclasses.field(default_factory=list)
     remove_negative_ocean_fraction: bool = True
+    max_sst_for_sea_ice: float | None = None
+    sst_name: str = "sst"
 
     def __call__(
         self,
@@ -126,6 +136,13 @@ class SeaIceFractionConfig:
                     out[self.sea_ice_fraction_name], rebalanced_sif
                 )
             out[self.sea_ice_fraction_name] = rebalanced_sif
+        if self.max_sst_for_sea_ice is not None:
+            too_warm = gen_data[self.sst_name] > self.max_sst_for_sea_ice
+            out[self.sea_ice_fraction_name] = torch.where(
+                too_warm,
+                torch.zeros_like(out[self.sea_ice_fraction_name]),
+                out[self.sea_ice_fraction_name],
+            )
         for name in self.zero_where_ice_free_names:
             out[name] = gen_data[name] * (out[self.sea_ice_fraction_name] > 0.0)
         return out
