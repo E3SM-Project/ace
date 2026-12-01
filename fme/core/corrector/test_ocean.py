@@ -136,6 +136,55 @@ def test_sea_ice_fraction_max_sst_zeroes_ice_in_warm_water():
     )
 
 
+def test_sea_ice_fraction_freezing_excess_ramp_caps_ice_in_warm_water():
+    def run(ramp: list[float] | None):
+        config = SeaIceFractionConfig(
+            sea_ice_fraction_name="sea_ice_fraction",
+            land_fraction_name="land_fraction",
+            zero_where_ice_free_names=["sea_ice_volume"],
+            freezing_excess_ramp=ramp,
+        )
+        # salinity 35 psu: freezing point 273.15 - 0.054 * 35 = 271.26 K;
+        # excesses -0.26, 2.74, 4.74, 6.74, NaN (land)
+        gen_data = {
+            "sea_ice_fraction": torch.tensor([0.9, 0.9, 0.9, 0.9, 0.9], device=DEVICE),
+            "sea_ice_volume": torch.ones(5, device=DEVICE),
+            "sst": torch.tensor(
+                [271.0, 274.0, 276.0, 278.0, float("nan")], device=DEVICE
+            ),
+            "salinityCoarsened_0": torch.full((5,), 35.0, device=DEVICE),
+        }
+        input_data = {"land_fraction": torch.zeros(5, device=DEVICE)}
+        return config(gen_data, input_data)
+
+    unchanged = run(None)
+    torch.testing.assert_close(
+        unchanged["sea_ice_fraction"], torch.full((5,), 0.9, device=DEVICE)
+    )
+    capped = run([2.0, 6.0])
+    # cap = clamp((6 - excess) / 4, 0, 1): 1, 0.815, 0.315, 0, NaN -> 1
+    torch.testing.assert_close(
+        capped["sea_ice_fraction"],
+        torch.tensor([0.9, 0.815, 0.315, 0.0, 0.9], device=DEVICE),
+        atol=1e-3,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        capped["sea_ice_volume"],
+        torch.tensor([1.0, 1.0, 1.0, 0.0, 1.0], device=DEVICE),
+    )
+
+
+@pytest.mark.parametrize("ramp", [[3.0, 3.0], [5.0, 1.0], [1.0], [0.0, float("inf")]])
+def test_sea_ice_fraction_freezing_excess_ramp_rejects_invalid(ramp):
+    with pytest.raises(ValueError):
+        SeaIceFractionConfig(
+            sea_ice_fraction_name="sea_ice_fraction",
+            land_fraction_name="land_fraction",
+            freezing_excess_ramp=ramp,
+        )
+
+
 def test_ocean_corrector_keep_gradient_through_clamps_forward_unchanged():
     # The straight-through flag must not change forward values; only gradients.
     torch.manual_seed(0)

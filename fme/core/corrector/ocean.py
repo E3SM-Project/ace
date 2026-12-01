@@ -95,7 +95,21 @@ class SeaIceFractionConfig:
             ice state in open ocean far too warm to hold ice. If None (the
             default), the SST is not used.
         sst_name: Name of the generated sea surface temperature variable,
-            used only when max_sst_for_sea_ice is set.
+            used only when max_sst_for_sea_ice or freezing_excess_ramp is set.
+        freezing_excess_ramp: If set, ``[start, end]`` in K: the sea ice
+            fraction is capped at ``clamp((end - excess) / (end - start), 0,
+            1)``, where ``excess`` is the generated SST minus the freezing
+            point of the generated surface salinity
+            (``273.15 - freezing_point_slope * S``). The cap is 1 (no change)
+            at or below ``start`` and 0 at or above ``end``, so ice is removed
+            smoothly from water too warm to hold it, where the cap is not
+            finite (e.g. land) nothing changes. Applied after the clamp and
+            before the fields in zero_where_ice_free_names are zeroed. If None
+            (the default), nothing changes.
+        salinity_name: Name of the generated surface salinity variable (psu),
+            used only when freezing_excess_ramp is set.
+        freezing_point_slope: Freezing point depression per psu (K/psu), used
+            only when freezing_excess_ramp is set.
     """
 
     sea_ice_fraction_name: str
@@ -104,6 +118,23 @@ class SeaIceFractionConfig:
     remove_negative_ocean_fraction: bool = True
     max_sst_for_sea_ice: float | None = None
     sst_name: str = "sst"
+    freezing_excess_ramp: list[float] | None = None
+    salinity_name: str = "salinityCoarsened_0"
+    freezing_point_slope: float = 0.054
+
+    def __post_init__(self):
+        if self.freezing_excess_ramp is not None:
+            if len(self.freezing_excess_ramp) != 2:
+                raise ValueError(
+                    "freezing_excess_ramp must be [start, end], got "
+                    f"{self.freezing_excess_ramp}"
+                )
+            start, end = self.freezing_excess_ramp
+            if not (math.isfinite(start) and math.isfinite(end) and start < end):
+                raise ValueError(
+                    "freezing_excess_ramp needs finite start < end, got "
+                    f"{self.freezing_excess_ramp}"
+                )
 
     def __call__(
         self,
@@ -142,6 +173,18 @@ class SeaIceFractionConfig:
                 too_warm,
                 torch.zeros_like(out[self.sea_ice_fraction_name]),
                 out[self.sea_ice_fraction_name],
+            )
+        if self.freezing_excess_ramp is not None:
+            start, end = self.freezing_excess_ramp
+            excess = gen_data[self.sst_name] - (
+                FREEZING_TEMPERATURE_KELVIN
+                - self.freezing_point_slope * gen_data[self.salinity_name]
+            )
+            cap = torch.nan_to_num(
+                torch.clamp((end - excess) / (end - start), 0.0, 1.0), nan=1.0
+            )
+            out[self.sea_ice_fraction_name] = torch.minimum(
+                out[self.sea_ice_fraction_name], cap
             )
         for name in self.zero_where_ice_free_names:
             out[name] = gen_data[name] * (out[self.sea_ice_fraction_name] > 0.0)
