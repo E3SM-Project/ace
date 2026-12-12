@@ -192,3 +192,9 @@
   - Damping is in the old range, at its upper end. L6 runs higher: seeds 2 and 4 reach +0.17 to +0.24, above every old seed
     at e1/e2. The rc3 probe gives exactly the old value (+0.075), so the probe is consistent.
     Too early to read: L6 moved with epochs in the old runs. Watch e3-e5.
+
+## 2026-12-12 12:25: atm epoch 3; gates e3 queued; all 5 pools up
+- Atm e3 val: s1 0.2594, s2 0.2592, s3 (validation running at 12:14), s4 0.2585, s5 0.2592. E66S06 e3: 0.2583.
+- Queued 54-atm-gates-e3 (30 configs, 2 nodes); started 12:24 on 63017274.
+- Pool 63072728 started ~11:33. All 5 pools are running; 46 nodes idle (9 + 12 + 12 + 12 + the bad node nid003880).
+- Ocean e24, val 0.1405-0.1407 (Se50 e24 0.1418, e25 0.1404). Noramp controls at e8-e10. HPSS restore running 6 h.
