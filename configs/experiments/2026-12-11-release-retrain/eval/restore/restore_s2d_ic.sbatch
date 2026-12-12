@@ -13,12 +13,24 @@ D=/pscratch/sd/m/mahf708/final-hist-v2026.10.0-ace-repo/configs/experiments/2026
 M=/pscratch/sd/m/mahf708/ace/configs/experiments/2026-10-30-e3sm-hist-v2026.10.0/notes/archive-survey/hpss-manifests
 OUT=$D/old-runs; mkdir -p "$OUT"; cd "$OUT"
 H=/home/m/mahf708/hist-v2026.10
+# progress: count bytes read from HPSS and log every 5 min (job 63076999 hung 6 h with no output and no way to tell)
+meter() { python3 -c '
+import sys, time
+n = 0; t0 = t = time.time(); out = sys.stdout.buffer; inp = sys.stdin.buffer
+while True:
+    b = inp.read(1 << 22)
+    if not b: break
+    out.write(b); n += len(b)
+    if time.time() - t > 300:
+        t = time.time(); print(f"progress {sys.argv[1]} {n/1e9:.1f} GB {n/1e6/(t-t0):.0f} MB/s", file=sys.stderr, flush=True)
+print(f"progress {sys.argv[1]} done {n/1e9:.1f} GB", file=sys.stderr, flush=True)
+' "$1"; }
 
 echo "$(date -Is) data_006 gates-summary.txt"
-hsi -q "get - : $H/r3-000-top/data_006.tar" | tar -xf - --occurrence=1 gates-summary.txt; echo "rc=$?"
+hsi -q "get - : $H/r3-000-top/data_006.tar" | meter data_006 | tar -xf - --occurrence=1 gates-summary.txt; echo "rc=$?"
 
 echo "$(date -Is) data_001 s2d/ic subset"
-hsi -q "get - : $H/r3-033-s2d/data_001.tar" | tar -xf - --wildcards \
+hsi -q "get - : $H/r3-033-s2d/data_001.tar" | meter data_001 | tar -xf - --wildcards \
   's2d/ic/A/*' 's2d/ic/forcing/*' 's2d/ic/199005/*' 's2d/ic/maps/*' 's2d/ic/validation/*' \
   's2d/ic/oos/0051/*' 's2d/ic/oos/0151/*' 's2d/ic/oos/0251/*'
 echo "rc=$? $(date -Is)"

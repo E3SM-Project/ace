@@ -198,3 +198,14 @@
 - Queued 54-atm-gates-e3 (30 configs, 2 nodes); started 12:24 on 63017274.
 - Pool 63072728 started ~11:33. All 5 pools are running; 46 nodes idle (9 + 12 + 12 + 12 + the bad node nid003880).
 - Ocean e24, val 0.1405-0.1407 (Se50 e24 0.1418, e25 0.1404). Noramp controls at e8-e10. HPSS restore running 6 h.
+
+## 2026-12-12 12:35: HPSS restore done (from a login node)
+- Restore job 63076999 (xfer) hung for 6 h with no output, although HPSS streamed fine interactively. I cancelled it.
+- Resubmitting to xfer then failed ("No architecture specified ... Unspecified error", with or without -A/-C).
+- Ran the same script on login21 instead (setsid nohup; NERSC allows hsi from login nodes; the old campaign archived the same way).
+  It now has a progress meter.
+  - data_006: 7 s. data_001: 274 GB at ~750 MB/s in 6 min.
+- VERIFY: 414 files, 0 bad md5 against the manifests.
+  - eval/restore/old-runs/gates-summary.txt (md5 f48319ce...).
+  - eval/restore/old-runs/s2d/ic/{A,forcing,199005,maps,validation,oos/0051,0151,0251}, 26 GB.
+- S2D hindcasts (rc3 reference, then candidates) can now be set up. The s2d generator is not ported yet.
